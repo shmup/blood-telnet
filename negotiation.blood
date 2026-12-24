@@ -15,6 +15,10 @@ pub enum Change {
     Refused
 }
 
+/// What to say if the peer asks to enable an option.
+@derive(Copy, Eq, Show)
+pub enum Negotiation.Answer { Accept, Refuse }
+
 @derive(Copy, Eq, Show)
 pub struct Negotiation.Outcome {
     /// The verb to send back about the same option.
@@ -45,13 +49,13 @@ priv fn may_be_on(n: Negotiation, side: Side, option: u8) -> bool {
     n.states[side.slot(option)] is .Yes | .WantNo | .WantNoThenYes
 }
 
-/// Handles a message from the peer. `agree` says whether to accept if it is asking to enable the option.
-pub fn Negotiation.receive(mut n: Negotiation, verb: Verb, option: u8, agree: bool) -> Negotiation.Outcome {
+/// Handles a message from the peer. `answer` is only used if it is asking to enable the option.
+pub fn Negotiation.receive(mut n: Negotiation, verb: Verb, option: u8, answer: Negotiation.Answer) -> Negotiation.Outcome {
     let side = side_of(verb)
     let on = verb is .Will | .Do
     let at = side.slot(option)
     let old = n.states[at]
-    let step = on_receive(old, on, agree)
+    let step = on_receive(old, on, answer)
     n.states[at] = step.state
     Negotiation.Outcome { reply: verb_to_send(side, step.send), change: change_between(old, step.state) }
 }
@@ -96,11 +100,14 @@ priv fn change_between(old: OptionState, now: OptionState) -> Option<Change> {
     .None
 }
 
-priv fn on_receive(state: OptionState, on: bool, agree: bool) -> Negotiation.Step {
+priv fn on_receive(state: OptionState, on: bool, answer: Negotiation.Answer) -> Negotiation.Step {
     match state {
         .No => {
             if !on { return .{ state: .No } }
-            if agree { .{ state: .Yes, send: .Some(true) } } else { .{ state: .No, send: .Some(false) } }
+            match answer {
+                .Accept => .{ state: .Yes, send: .Some(true) },
+                .Refuse => .{ state: .No, send: .Some(false) },
+            }
         },
         .Yes => if on { .{ state: .Yes } } else { .{ state: .No, send: .Some(false) } },
         // Answering "off" with "on" breaks the protocol. The RFC settles it without sending more.

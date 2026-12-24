@@ -4,45 +4,45 @@ priv fn outcome(reply: Option<Verb>, change: Option<Change>) -> Negotiation.Outc
 
 test "peer enables and disables an option (libtelnet rfc1143)" {
     let n = Negotiation.new()
-    assert n.receive(.Do, 93, true) == outcome(.Some(.Will), .Some(.Enabled))
-    assert n.receive(.Do, 93, true) == outcome(.None, .None)
-    assert n.receive(.Do, 31, false) == outcome(.Some(.Wont), .None)
-    assert n.receive(.Dont, 93, true) == outcome(.Some(.Wont), .Some(.Disabled))
-    assert n.receive(.Dont, 93, true) == outcome(.None, .None)
+    assert n.receive(.Do, 93, .Accept) == outcome(.Some(.Will), .Some(.Enabled))
+    assert n.receive(.Do, 93, .Accept) == outcome(.None, .None)
+    assert n.receive(.Do, 31, .Refuse) == outcome(.Some(.Wont), .None)
+    assert n.receive(.Dont, 93, .Accept) == outcome(.Some(.Wont), .Some(.Disabled))
+    assert n.receive(.Dont, 93, .Accept) == outcome(.None, .None)
 }
 
 test "our request is accepted or refused without another reply" {
     let n = Negotiation.new()
     assert n.enable(.Remote, 86) == .Some(.Do)
     assert !n.is_enabled(.Remote, 86)
-    assert n.receive(.Will, 86, false) == outcome(.None, .Some(.Enabled))
+    assert n.receive(.Will, 86, .Refuse) == outcome(.None, .Some(.Enabled))
     assert n.enable(.Local, 24) == .Some(.Will)
-    assert n.receive(.Dont, 24, true) == outcome(.None, .Some(.Refused))
+    assert n.receive(.Dont, 24, .Accept) == outcome(.None, .Some(.Refused))
 }
 
 test "a request made while waiting is queued, and a second one cancels it (RFC 1143 section 5)" {
     let n = Negotiation.new()
     assert n.enable(.Remote, 1) == .Some(.Do)
     assert n.disable(.Remote, 1) == .None
-    assert n.receive(.Will, 1, true) == outcome(.Some(.Dont), .None)
+    assert n.receive(.Will, 1, .Accept) == outcome(.Some(.Dont), .None)
     assert n.enable(.Remote, 1) == .None
-    assert n.receive(.Wont, 1, true) == outcome(.Some(.Do), .None)
+    assert n.receive(.Wont, 1, .Accept) == outcome(.Some(.Do), .None)
     assert n.disable(.Remote, 1) == .None
     assert n.enable(.Remote, 1) == .None
-    assert n.receive(.Will, 1, true) == outcome(.None, .Some(.Enabled))
+    assert n.receive(.Will, 1, .Accept) == outcome(.None, .Some(.Enabled))
 }
 
 test "a peer that answers DONT with WILL gets no reply (RFC 1143 section 7)" {
     let n = Negotiation.new()
-    n.receive(.Will, 1, true)
+    n.receive(.Will, 1, .Accept)
     assert n.disable(.Remote, 1) == .Some(.Dont)
-    assert n.receive(.Will, 1, true) == outcome(.None, .None)
+    assert n.receive(.Will, 1, .Accept) == outcome(.None, .None)
     assert !n.is_enabled(.Remote, 1)
 
-    n.receive(.Will, 1, true)
+    n.receive(.Will, 1, .Accept)
     n.disable(.Remote, 1)
     n.enable(.Remote, 1)
-    assert n.receive(.Will, 1, true) == outcome(.None, .Some(.Enabled))
+    assert n.receive(.Will, 1, .Accept) == outcome(.None, .Some(.Enabled))
 }
 
 test "every option and side is separate" {
@@ -50,9 +50,9 @@ test "every option and side is separate" {
     for i in 0..256 {
         let option = i.to_u8()
         assert !n.is_enabled(.Local, option) && !n.is_enabled(.Remote, option)
-        n.receive(.Do, option, true)
+        n.receive(.Do, option, .Accept)
         assert n.is_enabled(.Local, option) && !n.is_enabled(.Remote, option)
-        n.receive(.Will, option, true)
+        n.receive(.Will, option, .Accept)
         assert n.is_enabled(.Remote, option)
     }
 }
@@ -72,7 +72,7 @@ priv struct Link {
 @derive(Copy, Eq)
 priv enum LinkAct {
     Request { at_a: bool, on: bool }
-    Deliver { at_a: bool, agree: bool }
+    Deliver { at_a: bool, answer: Negotiation.Answer }
 }
 
 @derive(Copy)
@@ -82,7 +82,7 @@ impl verify.Named<LinkAct> for LinkModel {
     fn action_name(_m: Self, act: LinkAct) -> str {
         match act {
             .Request { at_a, on } => "request at_a=$at_a on=$on",
-            .Deliver { at_a, agree } => "deliver at_a=$at_a agree=$agree",
+            .Deliver { at_a, answer } => "deliver at_a=$at_a answer=$answer",
         }
     }
 }
@@ -96,9 +96,13 @@ impl verify.Model<Link, LinkAct> for LinkModel {
         let ends: [bool; 2] = [true, false]
         for at_a in ends {
             let waiting = if at_a { s.to_a.len() } else { s.to_b.len() }
-            for flag in ends {
-                if s.requests < m.max_requests { out.push(.Request { at_a: at_a, on: flag }) }
-                if waiting > 0 { out.push(.Deliver { at_a: at_a, agree: flag }) }
+            if s.requests < m.max_requests {
+                out.push(.Request { at_a: at_a, on: true })
+                out.push(.Request { at_a: at_a, on: false })
+            }
+            if waiting > 0 {
+                out.push(.Deliver { at_a: at_a, answer: .Accept })
+                out.push(.Deliver { at_a: at_a, answer: .Refuse })
             }
         }
     }
@@ -115,11 +119,11 @@ impl verify.Model<Link, LinkAct> for LinkModel {
                 next.requests += 1
                 on_request(state, on)
             },
-            .Deliver { agree, .. } => {
+            .Deliver { answer, .. } => {
                 let on = try {
                     if at_a { next.to_a.remove(0)? } else { next.to_b.remove(0)? }
                 } catch { NotFound { .. } => return .None }
-                on_receive(state, on, agree)
+                on_receive(state, on, answer)
             },
         }
         if at_a { next.a = done.state } else { next.b = done.state }

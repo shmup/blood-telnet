@@ -203,11 +203,11 @@ priv fn Session.handle(mut s: Session, move event: Parser.Event) -> Option<Sessi
         .Malformed(option) => return .Some(.Malformed(option)),
         .Negotiate { verb, option } => {
             let side = side_of(verb)
-            let agree = match side {
+            let allowed = match side {
                 .Local => s.allowed_local[option.to_u64()],
                 .Remote => s.allowed_remote[option.to_u64()],
             }
-            let outcome = s.negotiation.receive(verb, option, agree)
+            let outcome = s.negotiation.receive(verb, option, if allowed { .Accept } else { .Refuse })
             s.negotiate(outcome.reply, option)
             if outcome.change is .Some(change) {
                 if side == .Local && change == .Enabled { s.start_option(option) }
