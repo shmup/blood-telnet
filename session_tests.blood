@@ -87,3 +87,37 @@ test "sending escapes data and keeps its order with replies" {
     s.send_subnegotiation(31, b"\x00\xff")
     assert s.take_output() == b"a\xff\xff\xff\xfc\x01\xff\xf9\xff\xfa\x1f\x00\xff\xff\xff\xf0"
 }
+
+test "window size is sent once agreed, then on every resize (RFC 1073 example 1)" {
+    let s = Session.new()
+    s.allow(.Local, OPTION_WINDOW_SIZE)
+    s.set_window_size(80, 24)
+    assert s.take_output() == []
+    feed(mut s, b"\xff\xfd\x1f", 9)
+    assert s.take_output() == b"\xff\xfb\x1f\xff\xfa\x1f\x00\x50\x00\x18\xff\xf0"
+    s.set_window_size(80, 64)
+    assert s.take_output() == b"\xff\xfa\x1f\x00\x50\x00\x40\xff\xf0"
+}
+
+test "window size we offered is sent when the peer agrees, with IAC doubled (RFC 1073 example 2)" {
+    let s = Session.new()
+    s.set_window_size(300, 255)
+    s.enable(.Local, OPTION_WINDOW_SIZE)
+    assert s.take_output() == b"\xff\xfb\x1f"
+    feed(mut s, b"\xff\xfd\x1f", 9)
+    assert s.take_output() == b"\xff\xfa\x1f\x01\x2c\x00\xff\xff\xff\xf0"
+}
+
+test "window size stops when the peer turns it off, and the latest is sent if it comes back" {
+    let s = Session.new()
+    s.allow(.Local, OPTION_WINDOW_SIZE)
+    feed(mut s, b"\xff\xfd\x1f", 9)
+    assert s.take_output() == b"\xff\xfb\x1f"
+    s.set_window_size(80, 24)
+    feed(mut s, b"\xff\xfe\x1f", 9)
+    s.take_output()
+    s.set_window_size(1, 2)
+    assert s.take_output() == []
+    feed(mut s, b"\xff\xfd\x1f", 9)
+    assert s.take_output() == b"\xff\xfb\x1f\xff\xfa\x1f\x00\x01\x00\x02\xff\xf0"
+}

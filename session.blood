@@ -16,11 +16,16 @@ pub enum Session.Event {
     Option { side: Side, option: u8, change: Change }
 }
 
+/// In characters.
+@derive(Copy)
+priv struct WindowSize { width: u16, height: u16 }
+
 pub struct Session {
     priv parser: Parser
     priv negotiation: Negotiation
     priv allowed_local: Vec<bool>
     priv allowed_remote: Vec<bool>
+    priv window_size: Option<WindowSize>
     priv output: Vec<u8>
 }
 
@@ -33,6 +38,7 @@ pub fn Session.with_max_subnegotiation(max_subnegotiation: u64) -> Session {
         negotiation: Negotiation.new()
         allowed_local: Vec.filled(256, false)
         allowed_remote: Vec.filled(256, false)
+        window_size: .None
         output: []
     }
 }
@@ -75,6 +81,7 @@ pub fn Session.next(mut s: Session, input: [u8], mut at: u64) -> Option<Session.
                 let outcome = s.negotiation.receive(verb, option, agree)
                 s.negotiate(outcome.reply, option)
                 if outcome.change is .Some(change) {
+                    if side == .Local && change == .Enabled { s.start_option(option) }
                     return .Some(.Option { side: side, option: option, change: change })
                 }
             },
@@ -91,8 +98,28 @@ pub fn Session.send_subnegotiation(mut s: Session, option: u8, data: [u8]) {
     push_subnegotiation(mut s.output, option, data)
 }
 
+/// Sets the window size in characters, where 0 means unknown. It is sent now if `OPTION_WINDOW_SIZE`
+/// is on, and again each time the option comes on. Call it on every resize.
+pub fn Session.set_window_size(mut s: Session, width: u16, height: u16) {
+    s.window_size = .Some(WindowSize { width: width, height: height })
+    if s.is_enabled(.Local, OPTION_WINDOW_SIZE) { s.send_window_size() }
+}
+
 /// Takes the bytes waiting to be sent to the peer, leaving none behind.
 pub fn Session.take_output(mut s: Session) -> Vec<u8> { std.mem.take(mut s.output) }
+
+/// Runs when one of our own options comes on.
+priv fn Session.start_option(mut s: Session, option: u8) {
+    if option == OPTION_WINDOW_SIZE { s.send_window_size() }
+}
+
+priv fn Session.send_window_size(mut s: Session) {
+    let .Some(size) = s.window_size else { return }
+    let data: Vec<u8> = []
+    data.push_u16_be(size.width)
+    data.push_u16_be(size.height)
+    s.send_subnegotiation(OPTION_WINDOW_SIZE, data)
+}
 
 priv fn Session.set_allowed(mut s: Session, side: Side, option: u8, allowed: bool) {
     match side {
