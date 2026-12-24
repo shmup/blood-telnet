@@ -121,3 +121,64 @@ test "window size stops when the peer turns it off, and the latest is sent if it
     feed(mut s, b"\xff\xfd\x1f", 9)
     assert s.take_output() == b"\xff\xfb\x1f\xff\xfa\x1f\x00\x01\x00\x02\xff\xf0"
 }
+
+/// Sends `requests` terminal type requests and returns the names that come back, separated by commas.
+priv fn ask_terminal_types(mut s: Session, requests: u64) -> str {
+    let names = ""
+    for _ in 0..requests {
+        assert feed(mut s, b"\xff\xfa\x18\x01\xff\xf0", 9) == []
+        let events = feed(mut Session.new(), s.take_output(), 999)
+        assert events.len() == 1
+        if events[0] is .Subnegotiation { option, data } {
+            assert option == OPTION_TERMINAL_TYPE && data[0] == 0
+            if !names.is_empty() { names.push(",") }
+            names.push(std.text.from_utf8_lossy(data[1..]))
+        }
+    }
+    names
+}
+
+test "terminal types repeat the last, then start over (RFC 1091 section 8, MTTS)" {
+    let s = Session.new()
+    s.allow(.Local, OPTION_TERMINAL_TYPE)
+    s.set_terminal_types(["CLIENT", "XTERM", "MTTS 137"])
+    feed(mut s, b"\xff\xfd\x18", 9)
+    assert s.take_output() == b"\xff\xfb\x18"
+    assert ask_terminal_types(mut s, 6) == "CLIENT,XTERM,MTTS 137,MTTS 137,CLIENT,XTERM"
+}
+
+test "terminal types start over when the option is turned off and on (MTTS copyover)" {
+    let s = Session.new()
+    s.allow(.Local, OPTION_TERMINAL_TYPE)
+    s.set_terminal_types(["CLIENT", "XTERM"])
+    feed(mut s, b"\xff\xfd\x18", 9)
+    s.take_output()
+    assert ask_terminal_types(mut s, 1) == "CLIENT"
+    feed(mut s, b"\xff\xfe\x18\xff\xfd\x18", 9)
+    assert s.take_output() == b"\xff\xfc\x18\xff\xfb\x18"
+    assert ask_terminal_types(mut s, 1) == "CLIENT"
+}
+
+test "terminal type is UNKNOWN unless set (RFC 1091 section 6)" {
+    let s = Session.new()
+    s.allow(.Local, OPTION_TERMINAL_TYPE)
+    feed(mut s, b"\xff\xfd\x18", 9)
+    s.take_output()
+    assert ask_terminal_types(mut s, 3) == "UNKNOWN,UNKNOWN,UNKNOWN"
+    s.set_terminal_types([])
+    assert ask_terminal_types(mut s, 1) == "UNKNOWN"
+}
+
+test "several terminal type requests in one read are all answered" {
+    let s = Session.new()
+    s.allow(.Local, OPTION_TERMINAL_TYPE)
+    s.set_terminal_types(["A", "B"])
+    feed(mut s, b"\xff\xfd\x18\xff\xfa\x18\x01\xff\xf0\xff\xfa\x18\x01\xff\xf0", 99)
+    assert s.take_output() == b"\xff\xfb\x18\xff\xfa\x18\x00A\xff\xf0\xff\xfa\x18\x00B\xff\xf0"
+}
+
+test "a terminal type request is not answered while the option is off" {
+    let s = Session.new()
+    assert feed(mut s, b"\xff\xfa\x18\x01\xff\xf0", 9) == [.Subnegotiation { option: 24, data: b"\x01" }]
+    assert s.take_output() == []
+}

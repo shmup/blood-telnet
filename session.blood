@@ -1,6 +1,9 @@
 /// One end of a telnet connection: parses input, answers option negotiation and collects the bytes to send.
 namespace telnet
 
+priv const TERMINAL_TYPE_IS: u8 = 0
+priv const TERMINAL_TYPE_SEND: u8 = 1
+
 @derive(Eq, Show)
 pub enum Session.Event {
     /// Unescaped data. One run of text can arrive as several events.
@@ -26,6 +29,9 @@ pub struct Session {
     priv allowed_local: Vec<bool>
     priv allowed_remote: Vec<bool>
     priv window_size: Option<WindowSize>
+    priv terminal_types: Vec<str>
+    /// How many have been sent this time through the list. One past the end means the last was repeated.
+    priv terminal_types_sent: u64
     priv output: Vec<u8>
 }
 
@@ -39,6 +45,8 @@ pub fn Session.with_max_subnegotiation(max_subnegotiation: u64) -> Session {
         allowed_local: Vec.filled(256, false)
         allowed_remote: Vec.filled(256, false)
         window_size: .None
+        terminal_types: ["UNKNOWN"]
+        terminal_types_sent: 0
         output: []
     }
 }
@@ -63,13 +71,20 @@ pub fn Session.disable(mut s: Session, side: Side, option: u8) {
 pub fn Session.is_enabled(s: Session, side: Side, option: u8) -> bool { s.negotiation.is_enabled(side, option) }
 
 /// Works like `Parser.next`, but negotiation is answered here and only reported when an option changes.
+/// Requests for our terminal type are answered without being reported.
 /// Replies may be waiting in the output even when this returns `.None`.
 pub fn Session.next(mut s: Session, input: [u8], mut at: u64) -> Option<Session.Event> {
     while s.parser.next(input, mut at) is .Some(event) {
         match event {
             .Text(bytes) => return .Some(.Text(bytes)),
             .Command(code) => return .Some(.Command(code)),
-            .Subnegotiation { option, data } => return .Some(.Subnegotiation { option: option, data: data }),
+            .Subnegotiation { option, data } => {
+                if option == OPTION_TERMINAL_TYPE && data == [TERMINAL_TYPE_SEND] && s.is_enabled(.Local, option) {
+                    s.send_terminal_type()
+                } else {
+                    return .Some(.Subnegotiation { option: option, data: data })
+                }
+            },
             .Oversized(option) => return .Some(.Oversized(option)),
             .Malformed(option) => return .Some(.Malformed(option)),
             .Negotiate { verb, option } => {
@@ -105,12 +120,21 @@ pub fn Session.set_window_size(mut s: Session, width: u16, height: u16) {
     if s.is_enabled(.Local, OPTION_WINDOW_SIZE) { s.send_window_size() }
 }
 
+/// Sets the names to answer with when `OPTION_TERMINAL_TYPE` is on, starting again from the first. Each
+/// request gets the next name, then the last one twice to mark the end, then the first again. MUDs
+/// expect the MTTS list: client name, terminal type, then "MTTS " and a number. An empty list means "UNKNOWN".
+pub fn Session.set_terminal_types(mut s: Session, move names: Vec<str>) {
+    s.terminal_types = if names.is_empty() { ["UNKNOWN"] } else { move names }
+    s.terminal_types_sent = 0
+}
+
 /// Takes the bytes waiting to be sent to the peer, leaving none behind.
 pub fn Session.take_output(mut s: Session) -> Vec<u8> { std.mem.take(mut s.output) }
 
 /// Runs when one of our own options comes on.
 priv fn Session.start_option(mut s: Session, option: u8) {
     if option == OPTION_WINDOW_SIZE { s.send_window_size() }
+    if option == OPTION_TERMINAL_TYPE { s.terminal_types_sent = 0 }
 }
 
 priv fn Session.send_window_size(mut s: Session) {
@@ -119,6 +143,15 @@ priv fn Session.send_window_size(mut s: Session) {
     data.push_u16_be(size.width)
     data.push_u16_be(size.height)
     s.send_subnegotiation(OPTION_WINDOW_SIZE, data)
+}
+
+priv fn Session.send_terminal_type(mut s: Session) {
+    let repeating = s.terminal_types_sent == s.terminal_types.len()
+    let index = if repeating { s.terminal_types_sent - 1 } else { s.terminal_types_sent }
+    let data: Vec<u8> = [TERMINAL_TYPE_IS]
+    data.push_bytes(std.bytes.of_str(s.terminal_types[index]))
+    s.send_subnegotiation(OPTION_TERMINAL_TYPE, data)
+    s.terminal_types_sent = if repeating { 0 } else { index + 1 }
 }
 
 priv fn Session.set_allowed(mut s: Session, side: Side, option: u8, allowed: bool) {

@@ -5,6 +5,9 @@ namespace telnet
 /// RFC 1073, often called NAWS. The client is the `.Local` side.
 pub const OPTION_WINDOW_SIZE: u8 = 31
 
+/// RFC 1091, often called TTYPE. The client is the `.Local` side.
+pub const OPTION_TERMINAL_TYPE: u8 = 24
+
 /// RFC 857. `Session` only negotiates it. A server that turns it on is asking the client to stop showing
 /// what's typed, which MUDs use to hide passwords.
 pub const OPTION_ECHO: u8 = 1
