@@ -1,0 +1,58 @@
+namespace telnet
+
+test "text and subnegotiation data double IAC" {
+    let out: Vec<u8> = []
+    push_text(mut out, b"a\xffb")
+    push_subnegotiation(mut out, 31, b"\x00\xff\x00\x18")
+    assert out == b"a\xff\xffb\xff\xfa\x1f\x00\xff\xff\x00\x18\xff\xf0"
+}
+
+test "commands and negotiation" {
+    let out: Vec<u8> = []
+    push_command(mut out, 249)
+    push_negotiate(mut out, .Will, 24)
+    push_negotiate(mut out, .Wont, 1)
+    push_negotiate(mut out, .Do, 201)
+    push_negotiate(mut out, .Dont, 86)
+    assert out == b"\xff\xf9\xff\xfb\x18\xff\xfc\x01\xff\xfd\xc9\xff\xfe\x56"
+}
+
+priv fn draw_bytes(mut t: std.Tape, min: u64) -> Vec<u8> {
+    let alphabet = b"\xff\xff\xfa\xf0\xfbA\r\x00"
+    let out: Vec<u8> = []
+    for _ in 0..t.uint_span(min, 12) { out.push(alphabet[t.pick(8)]) }
+    out
+}
+
+/// A command, negotiation or subnegotiation. Text is drawn separately, since neighbouring runs join.
+priv fn draw_event(mut t: std.Tape) -> Parser.Event {
+    let verbs: [Verb; 4] = [.Will, .Wont, .Do, .Dont]
+    match t.pick(3) {
+        0 => .Command(241 + t.pick(9).to_u8()),
+        1 => .Negotiate { verb: verbs[t.pick(4)], option: t.pick(256).to_u8() },
+        _ => .Subnegotiation { option: t.pick(255).to_u8(), data: draw_bytes(mut t, 0) },
+    }
+}
+
+priv fn push_event(mut out: Vec<u8>, e: Parser.Event) {
+    match e {
+        .Text(bytes) => push_text(mut out, bytes),
+        .Command(code) => push_command(mut out, code),
+        .Negotiate { verb, option } => push_negotiate(mut out, verb, option),
+        .Subnegotiation { option, data } => push_subnegotiation(mut out, option, data),
+        .Oversized | .Malformed => {},
+    }
+}
+
+test "the parser reads back whatever was encoded" {
+    verify.property(name: "round trip", seed: 2, trials: 1000) { mut t =>
+        let want: Vec<Parser.Event> = []
+        for _ in 0..t.uint_span(0, 8) {
+            if t.pick(2) == 0 { want.push(.Text(draw_bytes(mut t, 1))) }
+            want.push(draw_event(mut t))
+        }
+        let wire: Vec<u8> = []
+        for e in want { push_event(mut wire, e) }
+        events_of(wire, t.uint_span(1, 9), 64) == want
+    }
+}

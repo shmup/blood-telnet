@@ -23,6 +23,15 @@ priv fn verb_from_code(code: u8) -> Option<Verb> {
     }
 }
 
+priv fn verb_code(verb: Verb) -> u8 {
+    match verb {
+        .Will => 251,
+        .Wont => 252,
+        .Do => 253,
+        .Dont => 254,
+    }
+}
+
 @derive(Eq, Show)
 pub enum Parser.Event {
     /// Unescaped data. One run of text can arrive as several events.

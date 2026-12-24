@@ -1,0 +1,28 @@
+/// Writes telnet framing (RFC 854, RFC 855) onto the end of a byte buffer.
+namespace telnet
+
+/// Appends data with every IAC doubled. Newlines are not translated.
+pub fn push_text(mut out: Vec<u8>, bytes: [u8]) {
+    for b in bytes {
+        if b == IAC { out.push(IAC) }
+        out.push(b)
+    }
+}
+
+/// Appends a two byte command such as GA. Negotiation and subnegotiation have their own functions.
+pub fn push_command(mut out: Vec<u8>, code: u8) {
+    out.push(IAC)
+    out.push(code)
+}
+
+pub fn push_negotiate(mut out: Vec<u8>, verb: Verb, option: u8) {
+    push_command(mut out, verb_code(verb))
+    out.push(option)
+}
+
+pub fn push_subnegotiation(mut out: Vec<u8>, option: u8, data: [u8]) {
+    push_command(mut out, SB)
+    out.push(option)
+    push_text(mut out, data)
+    push_command(mut out, SE)
+}
