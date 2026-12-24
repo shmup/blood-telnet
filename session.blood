@@ -15,6 +15,10 @@ pub enum Session.Event {
     /// A GMCP message, while `OPTION_GMCP` is on. Package names differ in case between servers. The JSON
     /// is not checked, and is empty if there was none.
     Gmcp { package: str, json: Vec<u8> }
+    /// Both ends agreed on a character set, spelled as in `set_charsets`. Text after this uses it.
+    Charset { name: str }
+    /// The peer turned down our character sets, so nothing changes.
+    CharsetRejected
     /// Passed on even if the option is off, since some peers send data without negotiating first.
     Subnegotiation { option: u8, data: Vec<u8> }
     /// A subnegotiation over the size limit. Its data was dropped.
@@ -38,6 +42,9 @@ pub struct Session {
     priv terminal_types: Vec<str>
     /// How many have been sent this time through the list. One past the end means the last was repeated.
     priv terminal_types_sent: u64
+    priv charsets: Vec<str>
+    /// Our own request is waiting for an answer.
+    priv charset_requested: bool
     priv output: Vec<u8>
 }
 
@@ -53,6 +60,8 @@ pub fn Session.with_max_subnegotiation(max_subnegotiation: u64) -> Session {
         window_size: .None
         terminal_types: ["UNKNOWN"]
         terminal_types_sent: 0
+        charsets: []
+        charset_requested: false
         output: []
     }
 }
@@ -77,7 +86,7 @@ pub fn Session.disable(mut s: Session, side: Side, option: u8) {
 pub fn Session.is_enabled(s: Session, side: Side, option: u8) -> bool { s.negotiation.is_enabled(side, option) }
 
 /// Works like `Parser.next`, but negotiation is answered here and only reported when an option changes.
-/// Requests for our terminal type are answered without being reported.
+/// Requests for our terminal type, and for character sets we don't have, are answered without being reported.
 /// Replies may be waiting in the output even when this returns `.None`.
 pub fn Session.next(mut s: Session, input: [u8], mut at: u64) -> Option<Session.Event> {
     while s.parser.next(input, mut at) is .Some(event) {
@@ -92,6 +101,8 @@ pub fn Session.next(mut s: Session, input: [u8], mut at: u64) -> Option<Session.
                 } else if option == OPTION_GMCP && s.is_on(option) {
                     let message = split_gmcp(data)
                     return .Some(.Gmcp { package: message.package, json: message.json })
+                } else if option == OPTION_CHARSET && s.is_on(option) {
+                    if s.receive_charset(data) is .Some(e) { return .Some(e) }
                 } else {
                     return .Some(.Subnegotiation { option: option, data: data })
                 }
@@ -145,6 +156,11 @@ pub fn Session.set_terminal_types(mut s: Session, move names: Vec<str>) {
     s.terminal_types_sent = 0
 }
 
+/// Sets the character sets the caller can handle, most preferred first. Call it before turning
+/// `OPTION_CHARSET` on. A request from the peer gets the first of its names that is in the list, or a
+/// rejection. The list is also sent as our own request when the `.Local` side comes on.
+pub fn Session.set_charsets(mut s: Session, move names: Vec<str>) { s.charsets = move names }
+
 /// Takes the bytes waiting to be sent to the peer, leaving none behind.
 pub fn Session.take_output(mut s: Session) -> Vec<u8> { std.mem.take(mut s.output) }
 
@@ -163,6 +179,40 @@ priv fn Session.ends_prompt(s: Session, code: u8) -> bool {
 priv fn Session.start_option(mut s: Session, option: u8) {
     if option == OPTION_WINDOW_SIZE { s.send_window_size() }
     if option == OPTION_TERMINAL_TYPE { s.terminal_types_sent = 0 }
+    if option == OPTION_CHARSET {
+        s.charset_requested = !s.charsets.is_empty()
+        if s.charset_requested { s.send_subnegotiation(option, charset_request(s.charsets)) }
+    }
+}
+
+/// Answers a CHARSET message, and returns what to report. If requests cross, RFC 2066 has the client
+/// answer the server's while the server rejects the client's, so a request is answered either way.
+priv fn Session.receive_charset(mut s: Session, data: Vec<u8>) -> Option<Session.Event> {
+    let kind = if data.is_empty() { 0 } else { data[0] }
+    if kind == CHARSET_REQUEST {
+        for name in offered_charsets(data[1..]) {
+            if find_charset(s.charsets, name) is .Some(i) {
+                let reply: Vec<u8> = [CHARSET_ACCEPTED]
+                reply.push_bytes(name)
+                s.send_subnegotiation(OPTION_CHARSET, reply)
+                return .Some(.Charset(s.charsets[i].clone()))
+            }
+        }
+        s.send_subnegotiation(OPTION_CHARSET, [CHARSET_REJECTED])
+        return .None
+    }
+    if s.charset_requested {
+        if kind == CHARSET_ACCEPTED && find_charset(s.charsets, data[1..]) is .Some(i) {
+            s.charset_requested = false
+            return .Some(.Charset(s.charsets[i].clone()))
+        }
+        if kind == CHARSET_REJECTED || kind == CHARSET_TABLE_IS {
+            s.charset_requested = false
+            if kind == CHARSET_TABLE_IS { s.send_subnegotiation(OPTION_CHARSET, [CHARSET_TABLE_REJECTED]) }
+            return .Some(.CharsetRejected)
+        }
+    }
+    .Some(.Subnegotiation { option: OPTION_CHARSET, data: data.clone() })
 }
 
 priv fn Session.send_window_size(mut s: Session) {

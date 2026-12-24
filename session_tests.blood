@@ -238,3 +238,76 @@ test "sending GMCP leaves out the space when there is no JSON" {
     s.send_gmcp("Core.Ping", "")
     assert s.take_output() == b"\xff\xfa\xc9Core.Supports.Set [\"Char 1\"]\xff\xf0\xff\xfa\xc9Core.Ping\xff\xf0"
 }
+
+/// A session with the peer's side of CHARSET already on.
+priv fn charset_session(move names: Vec<str>) -> Session {
+    let s = Session.new()
+    s.set_charsets(move names)
+    s.allow(.Remote, OPTION_CHARSET)
+    feed(mut s, b"\xff\xfb\x2a", 9)
+    s.take_output()
+    s
+}
+
+test "a charset request gets the peer's first choice that we have, in its spelling (RFC 2066)" {
+    let s = charset_session(["US-ASCII", "UTF-8"])
+    assert feed(mut s, b"\xff\xfa\x2a\x01;KOI8-R;utf-8;us-ascii\xff\xf0", 99) == [.Charset("UTF-8")]
+    assert s.take_output() == b"\xff\xfa\x2a\x02utf-8\xff\xf0"
+}
+
+test "a charset request with nothing we have is rejected" {
+    let s = charset_session(["UTF-8"])
+    // A longer name, no names, no separator and an empty name.
+    for body in ["UTF-8859", "", ";", ";;"] {
+        s.send_subnegotiation(OPTION_CHARSET, "\u{1}$body")
+        let input = s.take_output()
+        assert feed(mut s, input, 99) == []
+        assert s.take_output() == b"\xff\xfa\x2a\x03\xff\xf0"
+    }
+}
+
+test "an offer to take a translation table is skipped over" {
+    for marker in ["[TTABLE]", "[TTABLE ]"] {
+        let s = charset_session(["UTF-8"])
+        s.send_subnegotiation(OPTION_CHARSET, "\u{1}$marker\u{1} UTF-8")
+        let input = s.take_output()
+        assert feed(mut s, input, 99) == [.Charset("UTF-8")]
+        s.take_output()
+        s.send_subnegotiation(OPTION_CHARSET, "\u{1}$marker")
+        let cut_short = s.take_output()
+        assert feed(mut s, cut_short, 99) == []
+    }
+}
+
+/// A session that has just sent its own request.
+priv fn requesting_session() -> Session needs { std.test.Asserts } {
+    let s = Session.new()
+    s.set_charsets(["UTF-8", "US-ASCII"])
+    s.allow(.Local, OPTION_CHARSET)
+    feed(mut s, b"\xff\xfd\x2a", 9)
+    assert s.take_output() == b"\xff\xfb\x2a\xff\xfa\x2a\x01;UTF-8;US-ASCII\xff\xf0"
+    s
+}
+
+test "our charsets are requested once agreed, and the answer is reported once" {
+    let s = requesting_session()
+    let accepted = b"\xff\xfa\x2a\x02us-ascii\xff\xf0"
+    assert feed(mut s, accepted, 99) == [.Charset("US-ASCII")]
+    assert feed(mut s, accepted, 99) == [.Subnegotiation { option: 42, data: b"\x02us-ascii" }]
+    let s2 = requesting_session()
+    assert feed(mut s2, b"\xff\xfa\x2a\x03\xff\xf0", 99) == [.CharsetRejected]
+    assert s2.take_output() == []
+}
+
+test "a translation table is turned down" {
+    let s = requesting_session()
+    assert feed(mut s, b"\xff\xfa\x2a\x04\x01;x\xff\xf0", 99) == [.CharsetRejected]
+    assert s.take_output() == b"\xff\xfa\x2a\x05\xff\xf0"
+}
+
+test "crossed charset requests: the server's is answered and ours is rejected (RFC 2066)" {
+    let s = requesting_session()
+    let input = b"\xff\xfa\x2a\x01 US-ASCII\xff\xf0\xff\xfa\x2a\x03\xff\xf0"
+    assert feed(mut s, input, 99) == [.Charset("US-ASCII"), .CharsetRejected]
+    assert s.take_output() == b"\xff\xfa\x2a\x02US-ASCII\xff\xf0"
+}

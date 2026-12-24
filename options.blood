@@ -18,6 +18,9 @@ pub const OPTION_SUPPRESS_GO_AHEAD: u8 = 3
 /// side that turns it on, so a client allows `.Remote`. Messages then go both ways.
 pub const OPTION_GMCP: u8 = 201
 
+/// RFC 2066. Allow `.Remote` to answer the peer's requests, and `.Local` to send it our own.
+pub const OPTION_CHARSET: u8 = 42
+
 /// RFC 857. `Session` only negotiates it. A server that turns it on is asking the client to stop showing
 /// what's typed, which MUDs use to hide passwords.
 pub const OPTION_ECHO: u8 = 1

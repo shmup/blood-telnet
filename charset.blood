@@ -1,0 +1,50 @@
+/// CHARSET subnegotiation (RFC 2066), without translation tables.
+namespace telnet
+
+priv const CHARSET_REQUEST: u8 = 1
+priv const CHARSET_ACCEPTED: u8 = 2
+priv const CHARSET_REJECTED: u8 = 3
+priv const CHARSET_TABLE_IS: u8 = 4
+priv const CHARSET_TABLE_REJECTED: u8 = 5
+
+priv const CHARSET_SEPARATOR: u8 = ';'
+
+/// Index of the name in `names`, ignoring case.
+priv fn find_charset(names: Vec<str>, name: [u8]) -> Option<u64> {
+    for i in 0..names.len() {
+        if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), names[i]) { return .Some(i) }
+    }
+    .None
+}
+
+/// The body of a request: each name with a separator before it.
+priv fn charset_request(names: Vec<str>) -> Vec<u8> {
+    let data: Vec<u8> = [CHARSET_REQUEST]
+    for name in names {
+        data.push(CHARSET_SEPARATOR)
+        data.push_bytes(std.bytes.of_str(name))
+    }
+    data
+}
+
+/// The names offered in a request, most preferred first. `data` starts after the REQUEST byte.
+priv fn offered_charsets(data: [u8]) -> Vec<Vec<u8>> {
+    let names: Vec<Vec<u8>> = []
+    let at = table_offer_len(data)
+    if at >= data.len() { return names }
+    let separator = data[at]
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at + 1, data.len(), separator)
+        if end > at + 1 { names.push(data[at + 1..end].to_vec()) }
+        at = end
+    }
+    names
+}
+
+/// Length of the offer to accept a translation table: a marker and a version byte. The RFC spells the
+/// marker with a space in its grammar and without one in its text.
+priv fn table_offer_len(data: [u8]) -> u64 {
+    if data.starts_with(b"[TTABLE]") { return 9 }
+    if data.starts_with(b"[TTABLE ]") { return 10 }
+    0
+}
