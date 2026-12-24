@@ -1,0 +1,111 @@
+namespace telnet
+
+/// Parses `input` in reads of `step` bytes, joining neighbouring text events.
+priv fn events_of(input: [u8], step: u64, max_subnegotiation: u64) -> Vec<Parser.Event> {
+    let p = Parser.with_max_subnegotiation(max_subnegotiation)
+    let out: Vec<Parser.Event> = []
+    let text: Vec<u8> = []
+    let from: u64 = 0
+    while from < input.len() {
+        let end = std.num.min<u64>(from + step, input.len())
+        let at: u64 = 0
+        while p.next(input[from..end], mut at) is .Some(e) {
+            if e is .Text(bytes) {
+                text.push_bytes(bytes)
+            } else {
+                if !text.is_empty() { out.push(.Text(std.mem.take(mut text))) }
+                out.push(e.clone())
+            }
+        }
+        from = end
+    }
+    if !text.is_empty() { out.push(.Text(move text)) }
+    out
+}
+
+/// Asserts the events for `input` read whole and at every smaller read size.
+priv fn check_events(input: [u8], want: Vec<Parser.Event>) needs { std.test.Asserts } {
+    for step in 1..=input.len() { assert events_of(input, step, 64) == want }
+}
+
+test "plain text passes through (libtelnet simple01)" {
+    check_events(b"This is a single line of input", [.Text(b"This is a single line of input")])
+}
+
+test "a two byte command (libtelnet simple02)" {
+    check_events(b"\xff\xf9", [.Command(249)])
+}
+
+test "IAC IAC is one data byte (RFC 854)" {
+    check_events(b"a\xff\xffb\xff\xff", [.Text(b"a\xffb\xff")])
+}
+
+test "CR NUL is not translated" {
+    check_events(b"a\r\x00b\r\n", [.Text(b"a\r\x00b\r\n")])
+}
+
+test "all four negotiation verbs, including option 255" {
+    check_events(b"\xff\xfb\x01\xff\xfc\x02\xff\xfd\x03\xff\xfe\xff", [
+        .Negotiate { verb: .Will, option: 1 },
+        .Negotiate { verb: .Wont, option: 2 },
+        .Negotiate { verb: .Do, option: 3 },
+        .Negotiate { verb: .Dont, option: 255 },
+    ])
+}
+
+test "terminal type subnegotiations (libtelnet ttype01)" {
+    check_events(b"\xff\xfa\x18\x01\xff\xf0\xff\xfa\x18\x00xterm\xff\xf0", [
+        .Subnegotiation { option: 24, data: b"\x01" },
+        .Subnegotiation { option: 24, data: b"\x00xterm" },
+    ])
+}
+
+test "subnegotiation data can be empty or hold escaped IAC (RFC 855)" {
+    check_events(b"\xff\xfa\x56\xff\xf0\xff\xfa\x1f\x00\xff\xff\x00\x18\xff\xf0", [
+        .Subnegotiation { option: 86, data: [] },
+        .Subnegotiation { option: 31, data: b"\x00\xff\x00\x18" },
+    ])
+}
+
+test "a command inside a subnegotiation ends it and still counts" {
+    check_events(b"\xff\xfa\x18\x01\xff\xfb\x01ok", [
+        .Malformed(24),
+        .Negotiate { verb: .Will, option: 1 },
+        .Text(b"ok"),
+    ])
+}
+
+test "a subnegotiation with no option does not swallow what follows" {
+    check_events(b"\xff\xfa\xff\xf0ok", [
+        .Malformed(255),
+        .Command(240),
+        .Text(b"ok"),
+    ])
+}
+
+test "the size limit counts unescaped bytes and parsing carries on" {
+    let input = b"\xff\xfa\x01ab\xff\xff\xff\xf0\xff\xfa\x02abcd\xff\xf0\xff\xfa\x03x\xff\xf0"
+    let want: Vec<Parser.Event> = [
+        .Subnegotiation { option: 1, data: b"ab\xff" },
+        .Oversized(2),
+        .Subnegotiation { option: 3, data: b"x" },
+    ]
+    for step in 1..=input.len() { assert events_of(input, step, 3) == want }
+}
+
+test "bytes after a subnegotiation are left for the caller" {
+    let p = Parser.new()
+    let input = b"\xff\xfa\x56\xff\xf0\x78\x9c"
+    let at: u64 = 0
+    assert p.next(input, mut at) == .Some(.Subnegotiation { option: 86, data: [] })
+    assert at == 5
+}
+
+test "read sizes never change the events" {
+    verify.property(name: "split", seed: 1, trials: 1000) { mut t =>
+        let alphabet = b"\xff\xff\xff\xfa\xf0\xfd\x1fA\x00"
+        let input: Vec<u8> = []
+        for _ in 0..t.uint_span(0, 60) { input.push(alphabet[t.pick(9)]) }
+        events_of(input, t.uint_span(1, 9), 4) == events_of(input, 1000, 4)
+    }
+}

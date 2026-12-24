@@ -1,0 +1,135 @@
+/// Telnet framing (RFC 854, RFC 855): splits a byte stream into text, commands,
+/// option negotiation and subnegotiations.
+namespace telnet
+
+pub const IAC: u8 = 255
+
+/// Large enough for big GMCP messages, small enough that a hostile peer can't exhaust memory.
+pub const DEFAULT_MAX_SUBNEGOTIATION: u64 = 1_048_576
+
+priv const SB: u8 = 250
+priv const SE: u8 = 240
+
+@derive(Copy, Eq, Show)
+pub enum Verb { Will, Wont, Do, Dont }
+
+priv fn verb_from_code(code: u8) -> Option<Verb> {
+    match code {
+        251 => .Some(.Will),
+        252 => .Some(.Wont),
+        253 => .Some(.Do),
+        254 => .Some(.Dont),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub enum Parser.Event {
+    /// Unescaped data. One run of text can arrive as several events.
+    Text { bytes: Vec<u8> }
+    Command { code: u8 }
+    Negotiate { verb: Verb, option: u8 }
+    Subnegotiation { option: u8, data: Vec<u8> }
+    /// A subnegotiation over the size limit. Its data was dropped.
+    Oversized { option: u8 }
+    /// A subnegotiation cut off by another command, which is parsed next. Its data was dropped.
+    Malformed { option: u8 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Parser.State { Text, Iac, Verb { verb: Verb }, SubOption, SubData, SubIac }
+
+pub struct Parser {
+    priv state: Parser.State
+    priv option: u8
+    priv data: Vec<u8>
+    priv oversized: bool
+    priv max_subnegotiation: u64
+}
+
+pub fn Parser.new() -> Parser { Parser.with_max_subnegotiation(DEFAULT_MAX_SUBNEGOTIATION) }
+
+pub fn Parser.with_max_subnegotiation(max_subnegotiation: u64) -> Parser {
+    Parser { state: .Text, option: 0, data: [], oversized: false, max_subnegotiation: max_subnegotiation }
+}
+
+/// Returns the next event and moves `at` past the bytes it used, or `.None` once `input` is used up.
+/// Unfinished sequences carry over to the next `input`. Bytes from `at` on are untouched, so a caller
+/// can stop after any event and treat the rest differently (MCCP2 starts compressing mid-read).
+pub fn Parser.next(mut p: Parser, input: [u8], mut at: u64) -> Option<Parser.Event> {
+    while at < input.len() {
+        if p.step(input, mut at) is .Some(event) { return .Some(event) }
+    }
+    .None
+}
+
+/// Reads one byte, or a whole run of text.
+priv fn Parser.step(mut p: Parser, input: [u8], mut at: u64) -> Option<Parser.Event> {
+    let b = input[at]
+    if p.state is .Text && b != IAC {
+        let end = std.bytes.find_byte(input, at, input.len(), IAC)
+        let bytes = input[at..end].to_vec()
+        at = end
+        return .Some(.Text(bytes))
+    }
+    // A command that cuts a subnegotiation off is left to be read again as a command.
+    if !(p.state is .SubIac) || b == IAC || b == SE { at += 1 }
+    match p.state {
+        .Text => {
+            p.state = .Iac
+            .None
+        },
+        .Iac => p.read_command(b),
+        .Verb(verb) => {
+            p.state = .Text
+            .Some(.Negotiate { verb: verb, option: b })
+        },
+        .SubOption | .SubData | .SubIac => p.read_subnegotiation(b),
+    }
+}
+
+/// Handles the byte after an IAC outside a subnegotiation.
+priv fn Parser.read_command(mut p: Parser, b: u8) -> Option<Parser.Event> {
+    if verb_from_code(b) is .Some(verb) {
+        p.state = .Verb(verb)
+        return .None
+    }
+    if b == SB {
+        p.state = .SubOption
+        return .None
+    }
+    p.state = .Text
+    .Some(if b == IAC { .Text([IAC]) } else { .Command(b) })
+}
+
+/// Handles a byte after IAC SB, up to and including the IAC SE.
+priv fn Parser.read_subnegotiation(mut p: Parser, b: u8) -> Option<Parser.Event> {
+    if p.state is .SubOption {
+        if b == IAC {
+            p.state = .Iac
+            return .Some(.Malformed(IAC))
+        }
+        p.option = b
+        p.data.clear()
+        p.oversized = false
+        p.state = .SubData
+    } else if p.state is .SubData {
+        if b == IAC { p.state = .SubIac } else { p.push_data(b) }
+    } else if b == IAC {
+        p.push_data(b)
+        p.state = .SubData
+    } else if b == SE {
+        p.state = .Text
+        if p.oversized { return .Some(.Oversized(p.option)) }
+        return .Some(.Subnegotiation { option: p.option, data: std.mem.take(mut p.data) })
+    } else {
+        p.state = .Iac
+        p.data.clear()
+        return .Some(.Malformed(p.option))
+    }
+    .None
+}
+
+priv fn Parser.push_data(mut p: Parser, b: u8) {
+    if p.data.len() < p.max_subnegotiation { p.data.push(b) } else { p.oversized = true }
+}
