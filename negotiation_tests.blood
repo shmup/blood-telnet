@@ -1,0 +1,147 @@
+namespace telnet
+
+priv fn outcome(reply: Option<Verb>, change: Option<Change>) -> Negotiation.Outcome { Negotiation.Outcome { reply: reply, change: change } }
+
+test "peer enables and disables an option (libtelnet rfc1143)" {
+    let n = Negotiation.new()
+    assert n.receive(.Do, 93, true) == outcome(.Some(.Will), .Some(.Enabled))
+    assert n.receive(.Do, 93, true) == outcome(.None, .None)
+    assert n.receive(.Do, 31, false) == outcome(.Some(.Wont), .None)
+    assert n.receive(.Dont, 93, true) == outcome(.Some(.Wont), .Some(.Disabled))
+    assert n.receive(.Dont, 93, true) == outcome(.None, .None)
+}
+
+test "our request is accepted or refused without another reply" {
+    let n = Negotiation.new()
+    assert n.enable(.Remote, 86) == .Some(.Do)
+    assert !n.is_enabled(.Remote, 86)
+    assert n.receive(.Will, 86, false) == outcome(.None, .Some(.Enabled))
+    assert n.enable(.Local, 24) == .Some(.Will)
+    assert n.receive(.Dont, 24, true) == outcome(.None, .Some(.Refused))
+}
+
+test "a request made while waiting is queued, and a second one cancels it (RFC 1143 section 5)" {
+    let n = Negotiation.new()
+    assert n.enable(.Remote, 1) == .Some(.Do)
+    assert n.disable(.Remote, 1) == .None
+    assert n.receive(.Will, 1, true) == outcome(.Some(.Dont), .None)
+    assert n.enable(.Remote, 1) == .None
+    assert n.receive(.Wont, 1, true) == outcome(.Some(.Do), .None)
+    assert n.disable(.Remote, 1) == .None
+    assert n.enable(.Remote, 1) == .None
+    assert n.receive(.Will, 1, true) == outcome(.None, .Some(.Enabled))
+}
+
+test "a peer that answers DONT with WILL gets no reply (RFC 1143 section 7)" {
+    let n = Negotiation.new()
+    n.receive(.Will, 1, true)
+    assert n.disable(.Remote, 1) == .Some(.Dont)
+    assert n.receive(.Will, 1, true) == outcome(.None, .None)
+    assert !n.is_enabled(.Remote, 1)
+
+    n.receive(.Will, 1, true)
+    n.disable(.Remote, 1)
+    n.enable(.Remote, 1)
+    assert n.receive(.Will, 1, true) == outcome(.None, .Some(.Enabled))
+}
+
+test "every option and side is separate" {
+    let n = Negotiation.new()
+    for i in 0..256 {
+        let option = i.to_u8()
+        assert !n.is_enabled(.Local, option) && !n.is_enabled(.Remote, option)
+        n.receive(.Do, option, true)
+        assert n.is_enabled(.Local, option) && !n.is_enabled(.Remote, option)
+        n.receive(.Will, option, true)
+        assert n.is_enabled(.Remote, option)
+    }
+}
+
+/// One option on one side, seen by both ends, with the messages still on their way.
+@derive(Eq, Hash)
+priv struct Link {
+    a: OptionState
+    b: OptionState
+    to_a: Vec<bool>
+    to_b: Vec<bool>
+    requests: u64
+    sent: u64
+}
+
+/// `at_a` picks the end that acts.
+@derive(Copy, Eq)
+priv enum LinkAct {
+    Request { at_a: bool, on: bool }
+    Deliver { at_a: bool, agree: bool }
+}
+
+@derive(Copy)
+priv struct LinkModel { max_requests: u64 }
+
+impl verify.Named<LinkAct> for LinkModel {
+    fn action_name(_m: Self, act: LinkAct) -> str {
+        match act {
+            .Request { at_a, on } => "request at_a=$at_a on=$on",
+            .Deliver { at_a, agree } => "deliver at_a=$at_a agree=$agree",
+        }
+    }
+}
+
+impl verify.Model<Link, LinkAct> for LinkModel {
+    fn init(_m: Self, mut out: Vec<Link>) {
+        out.push(Link { a: .No, b: .No, to_a: [], to_b: [], requests: 0, sent: 0 })
+    }
+
+    fn actions(m: Self, s: Link, mut out: Vec<LinkAct>) {
+        let ends: [bool; 2] = [true, false]
+        for at_a in ends {
+            let waiting = if at_a { s.to_a.len() } else { s.to_b.len() }
+            for flag in ends {
+                if s.requests < m.max_requests { out.push(.Request { at_a: at_a, on: flag }) }
+                if waiting > 0 { out.push(.Deliver { at_a: at_a, agree: flag }) }
+            }
+        }
+    }
+
+    fn step(_m: Self, s: Link, act: LinkAct) -> Option<Link> {
+        let next = s.clone()
+        let at_a = match act {
+            .Request { at_a, .. } => at_a,
+            .Deliver { at_a, .. } => at_a,
+        }
+        let state = if at_a { s.a } else { s.b }
+        let done = match act {
+            .Request { on, .. } => {
+                next.requests += 1
+                on_request(state, on)
+            },
+            .Deliver { agree, .. } => {
+                let on = try {
+                    if at_a { next.to_a.remove(0)? } else { next.to_b.remove(0)? }
+                } catch { NotFound { .. } => return .None }
+                on_receive(state, on, agree)
+            },
+        }
+        if at_a { next.a = done.state } else { next.b = done.state }
+        if done.send is .Some(on) {
+            next.sent += 1
+            if at_a { next.to_b.push(on) } else { next.to_a.push(on) }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: Link, mut broken: Vec<verify.FailureId>) {
+        // A request costs at most itself and one answer, so a loop would break this.
+        if s.sent > 2 * s.requests { broken.push(verify.FailureId.invariant("link", .Custom("loop"))) }
+        if s.to_a.is_empty() && s.to_b.is_empty() {
+            let settled = s.a == s.b && (s.a == .Yes || s.a == .No)
+            if !settled { broken.push(verify.FailureId.invariant("link", .Custom("ends disagree"))) }
+        }
+    }
+}
+
+test "two ends always settle on the same answer, whatever they ask for and agree to" {
+    let spec = verify.spec<LinkModel, Link, LinkAct>(LinkModel { max_requests: 6 })
+    let space = spec.explore(.{ name: "link" })
+    assert space.is_exhausted() && space.states_len() > 100
+}

@@ -1,0 +1,113 @@
+/// Option negotiation by the Q method (RFC 1143), which can't fall into a request loop.
+namespace telnet
+
+/// Which end performs an option. We send WILL and WONT about `.Local`, DO and DONT about `.Remote`.
+@derive(Copy, Eq, Show)
+pub enum Side { Local, Remote }
+
+/// What the peer's message did to an option.
+@derive(Copy, Eq, Show)
+pub enum Change {
+    Enabled
+    /// The peer turned the option off. Turning it off ourselves takes effect at once and isn't reported.
+    Disabled
+    /// The peer turned down our request to enable the option.
+    Refused
+}
+
+@derive(Copy, Eq, Show)
+pub struct Negotiation.Outcome {
+    /// The verb to send back about the same option.
+    pub reply: Option<Verb>
+    pub change: Option<Change>
+}
+
+/// RFC 1143's state with its queue bit folded in. The `Then` states hold one queued opposite request.
+@derive(Copy, Eq, Hash, Show)
+priv enum OptionState { No, Yes, WantNo, WantNoThenYes, WantYes, WantYesThenNo }
+
+/// The next state, and the on or off message to send, if any.
+@derive(Copy, Eq, Show)
+priv struct Negotiation.Step { state: OptionState, send: Option<bool> = .None }
+
+/// The state of all 256 options on both sides. Everything starts off.
+pub struct Negotiation { priv states: Vec<OptionState> }
+
+pub fn Negotiation.new() -> Negotiation { Negotiation { states: Vec.filled(512, OptionState.No) } }
+
+/// An option is only on once both ends have agreed.
+pub fn Negotiation.is_enabled(n: Negotiation, side: Side, option: u8) -> bool {
+    n.states[side.slot(option)] == .Yes
+}
+
+/// Handles a message from the peer. `agree` says whether to accept if it is asking to enable the option.
+pub fn Negotiation.receive(mut n: Negotiation, verb: Verb, option: u8, agree: bool) -> Negotiation.Outcome {
+    let side: Side = if verb is .Will | .Wont { .Remote } else { .Local }
+    let on = verb is .Will | .Do
+    let at = side.slot(option)
+    let old = n.states[at]
+    let step = on_receive(old, on, agree)
+    n.states[at] = step.state
+    Negotiation.Outcome { reply: verb_to_send(side, step.send), change: change_between(old, step.state) }
+}
+
+/// Asks to turn an option on. Returns the verb to send now, or `.None` if nothing needs sending or the
+/// request has to wait for the peer to answer an earlier one.
+pub fn Negotiation.enable(mut n: Negotiation, side: Side, option: u8) -> Option<Verb> { n.request(side, option, true) }
+
+/// Asks to turn an option off. Returns the same as `Negotiation.enable`.
+pub fn Negotiation.disable(mut n: Negotiation, side: Side, option: u8) -> Option<Verb> { n.request(side, option, false) }
+
+priv fn Negotiation.request(mut n: Negotiation, side: Side, option: u8, on: bool) -> Option<Verb> {
+    let at = side.slot(option)
+    let step = on_request(n.states[at], on)
+    n.states[at] = step.state
+    verb_to_send(side, step.send)
+}
+
+/// Where an option is in `Negotiation.states`.
+priv fn Side.slot(side: Side, option: u8) -> u64 {
+    match side {
+        .Local => option.to_u64(),
+        .Remote => 256 + option.to_u64(),
+    }
+}
+
+priv fn verb_to_send(side: Side, send: Option<bool>) -> Option<Verb> {
+    let .Some(on) = send else { return .None }
+    match side {
+        .Local => .Some(if on { .Will } else { .Wont }),
+        .Remote => .Some(if on { .Do } else { .Dont }),
+    }
+}
+
+priv fn change_between(old: OptionState, now: OptionState) -> Option<Change> {
+    if old != .Yes && now == .Yes { return .Some(.Enabled) }
+    if old == .Yes && now != .Yes { return .Some(.Disabled) }
+    if old == .WantYes && now == .No { return .Some(.Refused) }
+    .None
+}
+
+priv fn on_receive(state: OptionState, on: bool, agree: bool) -> Negotiation.Step {
+    match state {
+        .No => {
+            if !on { return .{ state: .No } }
+            if agree { .{ state: .Yes, send: .Some(true) } } else { .{ state: .No, send: .Some(false) } }
+        },
+        .Yes => if on { .{ state: .Yes } } else { .{ state: .No, send: .Some(false) } },
+        // Answering "off" with "on" breaks the protocol. The RFC settles it without sending more.
+        .WantNo => .{ state: .No },
+        .WantNoThenYes => if on { .{ state: .Yes } } else { .{ state: .WantYes, send: .Some(true) } },
+        .WantYes => .{ state: if on { .Yes } else { .No } },
+        .WantYesThenNo => if on { .{ state: .WantNo, send: .Some(false) } } else { .{ state: .No } },
+    }
+}
+
+priv fn on_request(state: OptionState, on: bool) -> Negotiation.Step {
+    match state {
+        .No => if on { .{ state: .WantYes, send: .Some(true) } } else { .{ state: .No } },
+        .Yes => if on { .{ state: .Yes } } else { .{ state: .WantNo, send: .Some(false) } },
+        .WantNo | .WantNoThenYes => .{ state: if on { .WantNoThenYes } else { .WantNo } },
+        .WantYes | .WantYesThenNo => .{ state: if on { .WantYes } else { .WantYesThenNo } },
+    }
+}
