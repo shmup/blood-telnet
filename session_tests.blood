@@ -207,3 +207,34 @@ test "EOR ends a prompt only once the option is on (RFC 885)" {
         .EndOfPrompt,
     ]
 }
+
+test "GMCP messages are split into package and JSON" {
+    let s = Session.new()
+    s.allow(.Remote, OPTION_GMCP)
+    let input = b"\xff\xfb\xc9\xff\xfa\xc9char.vitals {\"hp\": 5, \"s\": \"a b\"}\xff\xf0\xff\xfa\xc9Core.Ping\xff\xf0"
+    assert feed(mut s, input, 999) == [
+        .Option { side: .Remote, option: 201, change: .Enabled },
+        .Gmcp { package: "char.vitals", json: b"{\"hp\": 5, \"s\": \"a b\"}" },
+        .Gmcp { package: "Core.Ping", json: [] },
+    ]
+}
+
+test "odd GMCP messages never fail" {
+    let s = Session.new()
+    s.allow(.Remote, OPTION_GMCP)
+    feed(mut s, b"\xff\xfb\xc9", 9)
+    let input = b"\xff\xfa\xc9\xff\xf0\xff\xfa\xc9a  \xff\xf0\xff\xfa\xc9 {}\xff\xf0\xff\xfa\xc9a \xff\xff{\xff\xf0"
+    assert feed(mut s, input, 999) == [
+        .Gmcp { package: "", json: [] },
+        .Gmcp { package: "a", json: [] },
+        .Gmcp { package: "", json: b"{}" },
+        .Gmcp { package: "a", json: b"\xff{" },
+    ]
+}
+
+test "sending GMCP leaves out the space when there is no JSON" {
+    let s = Session.new()
+    s.send_gmcp("Core.Supports.Set", "[\"Char 1\"]")
+    s.send_gmcp("Core.Ping", "")
+    assert s.take_output() == b"\xff\xfa\xc9Core.Supports.Set [\"Char 1\"]\xff\xf0\xff\xfa\xc9Core.Ping\xff\xf0"
+}

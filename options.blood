@@ -14,6 +14,10 @@ pub const OPTION_END_OF_RECORD: u8 = 25
 /// RFC 858. While the peer has this on, its GA commands no longer mean the end of a prompt.
 pub const OPTION_SUPPRESS_GO_AHEAD: u8 = 3
 
+/// Generic MUD Communication Protocol, https://tintin.mudhalla.net/protocols/gmcp/. The server is the
+/// side that turns it on, so a client allows `.Remote`. Messages then go both ways.
+pub const OPTION_GMCP: u8 = 201
+
 /// RFC 857. `Session` only negotiates it. A server that turns it on is asking the client to stop showing
 /// what's typed, which MUDs use to hide passwords.
 pub const OPTION_ECHO: u8 = 1

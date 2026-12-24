@@ -12,6 +12,9 @@ pub enum Session.Event {
     /// The peer sent GA or EOR, so the text before this is a whole prompt. One that the options say
     /// to ignore (RFC 858, RFC 885) arrives as a `.Command` instead.
     EndOfPrompt
+    /// A GMCP message, while `OPTION_GMCP` is on. Package names differ in case between servers. The JSON
+    /// is not checked, and is empty if there was none.
+    Gmcp { package: str, json: Vec<u8> }
     /// Passed on even if the option is off, since some peers send data without negotiating first.
     Subnegotiation { option: u8, data: Vec<u8> }
     /// A subnegotiation over the size limit. Its data was dropped.
@@ -86,6 +89,9 @@ pub fn Session.next(mut s: Session, input: [u8], mut at: u64) -> Option<Session.
             .Subnegotiation { option, data } => {
                 if option == OPTION_TERMINAL_TYPE && data == [TERMINAL_TYPE_SEND] && s.is_enabled(.Local, option) {
                     s.send_terminal_type()
+                } else if option == OPTION_GMCP && s.is_on(option) {
+                    let message = split_gmcp(data)
+                    return .Some(.Gmcp { package: message.package, json: message.json })
                 } else {
                     return .Some(.Subnegotiation { option: option, data: data })
                 }
@@ -118,6 +124,12 @@ pub fn Session.send_subnegotiation(mut s: Session, option: u8, data: [u8]) {
     push_subnegotiation(mut s.output, option, data)
 }
 
+/// Sends a GMCP message, such as `"Core.Hello"` with `"{\"client\":\"x\"}"`. The JSON can be empty. Wait
+/// until `OPTION_GMCP` is reported on: this doesn't check.
+pub fn Session.send_gmcp(mut s: Session, package: str, json: str) {
+    s.send_subnegotiation(OPTION_GMCP, join_gmcp(package, json))
+}
+
 /// Sets the window size in characters, where 0 means unknown. It is sent now if `OPTION_WINDOW_SIZE`
 /// is on, and again each time the option comes on. Call it on every resize.
 pub fn Session.set_window_size(mut s: Session, width: u16, height: u16) {
@@ -135,6 +147,9 @@ pub fn Session.set_terminal_types(mut s: Session, move names: Vec<str>) {
 
 /// Takes the bytes waiting to be sent to the peer, leaving none behind.
 pub fn Session.take_output(mut s: Session) -> Vec<u8> { std.mem.take(mut s.output) }
+
+/// Whether an option that carries data both ways is on, whichever end turned it on.
+priv fn Session.is_on(s: Session, option: u8) -> bool { s.is_enabled(.Local, option) || s.is_enabled(.Remote, option) }
 
 priv fn Session.ends_prompt(s: Session, code: u8) -> bool {
     match code {

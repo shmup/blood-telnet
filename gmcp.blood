@@ -1,0 +1,17 @@
+/// GMCP messages: a package name, then optional JSON after a space.
+namespace telnet
+
+@derive(Eq, Show)
+priv struct GmcpMessage { package: str, json: Vec<u8> }
+
+priv fn split_gmcp(data: [u8]) -> GmcpMessage {
+    let space = std.bytes.find_byte(data, 0, data.len(), ' ')
+    GmcpMessage {
+        package: std.text.from_utf8_lossy(data[0..space])
+        json: std.bytes.trim_ascii(data[space..]).to_vec()
+    }
+}
+
+priv fn join_gmcp(package: str, json: str) -> str {
+    if json.is_empty() { package.clone() } else { "$package $json" }
+}
