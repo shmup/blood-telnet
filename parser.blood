@@ -114,10 +114,6 @@ priv fn Parser.read_command(mut p: Parser, b: u8) -> Option<Parser.Event> {
 /// Handles a byte after IAC SB, up to and including the IAC SE.
 priv fn Parser.read_subnegotiation(mut p: Parser, b: u8) -> Option<Parser.Event> {
     if p.state is .SubOption {
-        if b == IAC {
-            p.state = .Iac
-            return .Some(.Malformed(IAC))
-        }
         p.option = b
         p.data.clear()
         p.oversized = false

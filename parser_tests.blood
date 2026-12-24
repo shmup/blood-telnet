@@ -75,10 +75,9 @@ test "a command inside a subnegotiation ends it and still counts" {
     ])
 }
 
-test "a subnegotiation with no option does not swallow what follows" {
-    check_events(b"\xff\xfa\xff\xf0ok", [
-        .Malformed(255),
-        .Command(240),
+test "255 after SB is an option, not an IAC (RFC 861)" {
+    check_events(b"\xff\xfa\xff\xfd\x01\xff\xf0ok", [
+        .Subnegotiation { option: 255, data: b"\xfd\x01" },
         .Text(b"ok"),
     ])
 }

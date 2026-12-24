@@ -30,7 +30,7 @@ priv fn draw_event(mut t: std.Tape) -> Parser.Event {
     match t.pick(3) {
         0 => .Command(241 + t.pick(9).to_u8()),
         1 => .Negotiate { verb: verbs[t.pick(4)], option: t.pick(256).to_u8() },
-        _ => .Subnegotiation { option: t.pick(255).to_u8(), data: draw_bytes(mut t, 0) },
+        _ => .Subnegotiation { option: t.pick(256).to_u8(), data: draw_bytes(mut t, 0) },
     }
 }
 
