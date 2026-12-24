@@ -1,0 +1,341 @@
+/// Streaming zlib decompression (RFC 1950, RFC 1951). std's needs the whole stream at once, while MCCP2
+/// flushes after each message and never says how much is coming.
+namespace telnet
+
+priv const WINDOW: u64 = 32_768
+priv const MAX_CODE_BITS: u64 = 15
+priv const END_OF_BLOCK: u64 = 256
+
+/// The order code length lengths are sent in (RFC 1951 3.2.7).
+priv const LENGTH_ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+@derive(Copy, Eq, Show)
+priv enum InflateState {
+    Header, Block, StoredLength, Stored, TableSizes, LengthLengths, CodeLengths, Symbol, Distance, Trailer
+    Done
+    /// The stream is corrupt. Nothing after this can be read.
+    Failed
+}
+
+/// A canonical Huffman code: how many codes have each length, and the symbols in code order.
+priv struct Huffman { counts: [u64; 16], symbols: Vec<u64> }
+
+/// What a run of bits starts with.
+@derive(Copy)
+priv enum Huffman.Decoded {
+    Symbol { symbol: u64, bits: u64 }
+    /// No symbol has a code like this.
+    Invalid
+    NeedsMore
+}
+
+priv struct Inflater {
+    state: InflateState
+    /// Input bits not used yet, lowest first. A byte is only taken when a step can't finish without
+    /// it, so nothing past the end of the stream is ever taken.
+    bits: u64
+    bit_count: u64
+    last_block: bool
+    stored_left: u64
+    literal_count: u64
+    distance_count: u64
+    length_count: u64
+    lengths: Vec<u8>
+    literals: Huffman
+    distances: Huffman
+    match_length: u64
+    /// The latest output, written round and round once it holds `WINDOW` bytes.
+    window: Vec<u8>
+    written: u64
+    adler: u32
+}
+
+pub fn Inflater.new() -> Inflater {
+    Inflater {
+        state: .Header
+        bits: 0
+        bit_count: 0
+        last_block: false
+        stored_left: 0
+        literal_count: 0
+        distance_count: 0
+        length_count: 0
+        lengths: []
+        literals: Huffman { counts: [0; 16], symbols: [] }
+        distances: Huffman { counts: [0; 16], symbols: [] }
+        match_length: 0
+        window: []
+        written: 0
+        adler: 1
+    }
+}
+
+/// Appends to `out` until it holds about `limit` bytes, the input is used up, or the stream is done or
+/// has failed. Moves `at` past the bytes it used. More output may be waiting if `limit` was reached.
+pub fn Inflater.inflate_into(mut z: Inflater, input: [u8], mut at: u64, limit: u64, mut out: Vec<u8>) {
+    while out.len() < limit && !(z.state is .Done | .Failed) {
+        if z.step(mut out) { continue }
+        if at == input.len() { return }
+        z.bits |= input[at].to_u64() << z.bit_count
+        z.bit_count += 8
+        at += 1
+    }
+}
+
+/// Does the next piece of work. Returns false, with nothing changed, if it needs another byte. So do the
+/// functions it calls.
+priv fn Inflater.step(mut z: Inflater, mut out: Vec<u8>) -> bool {
+    match z.state {
+        .Header => z.read_header(),
+        .Block => z.read_block(),
+        .StoredLength => z.read_stored_length(),
+        .Stored => z.copy_stored(mut out),
+        .TableSizes => z.read_table_sizes(),
+        .LengthLengths => z.read_length_length(),
+        .CodeLengths => z.read_code_length(),
+        .Symbol => z.read_symbol(mut out),
+        .Distance => z.read_distance(mut out),
+        .Trailer => z.read_trailer(),
+        .Done | .Failed => true,
+    }
+}
+
+priv fn Inflater.read_header(mut z: Inflater) -> bool {
+    if z.bit_count < 16 { return false }
+    let method = z.peek_bits(0, 8)
+    let flags = z.peek_bits(8, 8)
+    // Deflate, a window of at most 32K, a valid check and no preset dictionary.
+    let ok = method & 15 == 8 && method >> 4 <= 7 && (method * 256 + flags) % 31 == 0 && flags & 32 == 0
+    z.drop_bits(16)
+    z.state = if ok { .Block } else { .Failed }
+    true
+}
+
+priv fn Inflater.read_block(mut z: Inflater) -> bool {
+    if z.bit_count < 3 { return false }
+    z.last_block = z.peek_bits(0, 1) == 1
+    let kind = z.peek_bits(1, 2)
+    z.drop_bits(3)
+    match kind {
+        0 => {
+            z.drop_bits(z.bit_count % 8)
+            z.state = .StoredLength
+        },
+        1 => {
+            z.use_fixed_codes()
+            z.state = .Symbol
+        },
+        2 => { z.state = .TableSizes },
+        _ => { z.state = .Failed },
+    }
+    true
+}
+
+priv fn Inflater.read_stored_length(mut z: Inflater) -> bool {
+    if z.bit_count < 32 { return false }
+    z.stored_left = z.peek_bits(0, 16)
+    z.state = if z.stored_left ^ 0xffff == z.peek_bits(16, 16) { .Stored } else { .Failed }
+    z.drop_bits(32)
+    true
+}
+
+priv fn Inflater.copy_stored(mut z: Inflater, mut out: Vec<u8>) -> bool {
+    if z.stored_left == 0 {
+        z.end_block()
+        return true
+    }
+    if z.bit_count < 8 { return false }
+    z.emit(mut out, z.peek_bits(0, 8).to_u8())
+    z.drop_bits(8)
+    z.stored_left -= 1
+    true
+}
+
+priv fn Inflater.read_table_sizes(mut z: Inflater) -> bool {
+    if z.bit_count < 14 { return false }
+    z.literal_count = z.peek_bits(0, 5) + 257
+    z.distance_count = z.peek_bits(5, 5) + 1
+    z.length_count = z.peek_bits(10, 4) + 4
+    z.drop_bits(14)
+    z.lengths.clear()
+    z.state = if z.literal_count > 286 || z.distance_count > 30 { .Failed } else { .LengthLengths }
+    true
+}
+
+/// Reads one length of the code that the block's code lengths are written in.
+priv fn Inflater.read_length_length(mut z: Inflater) -> bool {
+    if z.lengths.len() < z.length_count {
+        if z.bit_count < 3 { return false }
+        z.lengths.push(z.peek_bits(0, 3).to_u8())
+        z.drop_bits(3)
+        return true
+    }
+    let lengths: Vec<u8> = Vec.filled(19, 0)
+    for i in 0..z.length_count { lengths[LENGTH_ORDER[i]] = z.lengths[i] }
+    z.lengths.clear()
+    z.state = if z.literals.build(lengths, false) { .CodeLengths } else { .Failed }
+    true
+}
+
+/// Checks the Adler-32 of the output.
+priv fn Inflater.read_trailer(mut z: Inflater) -> bool {
+    if z.bit_count < 32 { return false }
+    let sum: u64 = 0
+    for i in 0..4 { sum = sum * 256 + z.peek_bits(i * 8, 8) }
+    z.drop_bits(32)
+    z.state = if sum == z.adler.to_u64() { .Done } else { .Failed }
+    true
+}
+
+/// Reads one entry of a block's code lengths, which are themselves Huffman coded.
+priv fn Inflater.read_code_length(mut z: Inflater) -> bool {
+    let total = z.literal_count + z.distance_count
+    if z.lengths.len() == total {
+        // A block that can't end is invalid, and so is one whose codes don't add up.
+        let ok = z.lengths[END_OF_BLOCK] != 0
+            && z.literals.build(z.lengths[0..z.literal_count], true)
+            && z.distances.build(z.lengths[z.literal_count..total], true)
+        z.state = if ok { .Symbol } else { .Failed }
+        return true
+    }
+    let (symbol, bits) = match z.literals.decode(z.bits, z.bit_count) {
+        .Symbol { symbol, bits } => (symbol, bits),
+        .Invalid => return z.fail(),
+        .NeedsMore => return false,
+    }
+    if symbol < 16 {
+        z.lengths.push(symbol.to_u8())
+        z.drop_bits(bits)
+        return true
+    }
+    let extra: u64 = match symbol { 16 => 2, 17 => 3, _ => 7 }
+    if z.bit_count < bits + extra { return false }
+    let repeat = z.peek_bits(bits, extra) + (if symbol == 18 { 11 } else { 3 })
+    z.drop_bits(bits + extra)
+    if z.lengths.len() + repeat > total || (symbol == 16 && z.lengths.is_empty()) {
+        return z.fail()
+    }
+    let length: u8 = if symbol == 16 { z.lengths[z.lengths.len() - 1] } else { 0 }
+    for _ in 0..repeat { z.lengths.push(length) }
+    true
+}
+
+/// Reads a literal, the end of the block, or the length of a match.
+priv fn Inflater.read_symbol(mut z: Inflater, mut out: Vec<u8>) -> bool {
+    let (symbol, bits) = match z.literals.decode(z.bits, z.bit_count) {
+        .Symbol { symbol, bits } => (symbol, bits),
+        .Invalid => return z.fail(),
+        .NeedsMore => return false,
+    }
+    if symbol > 285 { return z.fail() }
+    if symbol <= END_OF_BLOCK {
+        z.drop_bits(bits)
+        if symbol == END_OF_BLOCK { z.end_block() } else { z.emit(mut out, symbol.to_u8()) }
+        return true
+    }
+    let i = symbol - 257
+    let extra = std.compress.deflate.LENGTH_EXTRA[i].to_u64()
+    if z.bit_count < bits + extra { return false }
+    z.match_length = std.compress.deflate.LENGTH_BASE[i].to_u64() + z.peek_bits(bits, extra)
+    z.drop_bits(bits + extra)
+    z.state = .Distance
+    true
+}
+
+/// Reads how far back a match is, and copies it.
+priv fn Inflater.read_distance(mut z: Inflater, mut out: Vec<u8>) -> bool {
+    let (symbol, bits) = match z.distances.decode(z.bits, z.bit_count) {
+        .Symbol { symbol, bits } => (symbol, bits),
+        .Invalid => return z.fail(),
+        .NeedsMore => return false,
+    }
+    if symbol > 29 { return z.fail() }
+    let extra = std.compress.deflate.DIST_EXTRA[symbol].to_u64()
+    if z.bit_count < bits + extra { return false }
+    let distance = std.compress.deflate.DIST_BASE[symbol].to_u64() + z.peek_bits(bits, extra)
+    z.drop_bits(bits + extra)
+    if distance > z.written { return z.fail() }
+    for _ in 0..z.match_length {
+        let b = z.window[(z.written - distance) % WINDOW]
+        z.emit(mut out, b)
+    }
+    z.state = .Symbol
+    true
+}
+
+/// `count` bits, starting `from` bits in. The caller has checked that they're there.
+priv fn Inflater.peek_bits(z: Inflater, from: u64, count: u64) -> u64 { (z.bits >> from) & ((1 << count) - 1) }
+
+/// Ends the stream as corrupt. Returns true, as a finished step does.
+priv fn Inflater.fail(mut z: Inflater) -> bool {
+    z.state = .Failed
+    true
+}
+
+priv fn Inflater.drop_bits(mut z: Inflater, count: u64) {
+    z.bits >>= count
+    z.bit_count -= count
+}
+
+priv fn Inflater.emit(mut z: Inflater, mut out: Vec<u8>, b: u8) {
+    out.push(b)
+    if z.written < WINDOW { z.window.push(b) } else { z.window[z.written % WINDOW] = b }
+    z.written += 1
+    z.adler = std.compress.deflate.adler32_from(z.adler, [b])
+}
+
+priv fn Inflater.end_block(mut z: Inflater) {
+    if z.last_block {
+        z.drop_bits(z.bit_count % 8)
+        z.state = .Trailer
+    } else {
+        z.state = .Block
+    }
+}
+
+/// The codes for block type 1 (RFC 1951 3.2.6).
+priv fn Inflater.use_fixed_codes(mut z: Inflater) {
+    let lengths: Vec<u8> = []
+    for i in 0..288 { lengths.push(if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 }) }
+    let _ = z.literals.build(lengths, false)
+    lengths = Vec.filled(32, 5)
+    let _ = z.distances.build(lengths, false)
+}
+
+/// Sets `h` to the code with these lengths, one per symbol, where 0 means unused. Returns false if they
+/// don't make a complete code. Like zlib, `allow_sparse` also accepts one code of 1 bit, or none.
+priv fn Huffman.build(mut h: Huffman, lengths: [u8], allow_sparse: bool) -> bool {
+    h.counts = [0; 16]
+    h.symbols.clear()
+    for length in lengths { h.counts[length.to_u64()] += 1 }
+    h.counts[0] = 0
+    let used: u64 = 0
+    let free: u64 = 1
+    for bits in 1..=MAX_CODE_BITS {
+        free *= 2
+        if h.counts[bits] > free { return false }
+        free -= h.counts[bits]
+        used += h.counts[bits]
+        for symbol in 0..lengths.len() {
+            if lengths[symbol].to_u64() == bits { h.symbols.push(symbol) }
+        }
+    }
+    free == 0 || (allow_sparse && (used == 0 || (used == 1 && h.counts[1] == 1)))
+}
+
+/// Reads one symbol from the low bits of `bits`, of which `available` have arrived.
+priv fn Huffman.decode(h: Huffman, bits: u64, available: u64) -> Huffman.Decoded {
+    let code: u64 = 0
+    let first: u64 = 0
+    let index: u64 = 0
+    for length in 1..=MAX_CODE_BITS {
+        if length > available { return .NeedsMore }
+        code = code * 2 + ((bits >> (length - 1)) & 1)
+        first *= 2
+        let count = h.counts[length]
+        if code < first + count { return .Symbol { symbol: h.symbols[index + code - first], bits: length } }
+        index += count
+        first += count
+    }
+    .Invalid
+}

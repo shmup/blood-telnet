@@ -1,0 +1,81 @@
+namespace telnet
+
+@derive(Eq, Show)
+priv struct Inflated { bytes: Vec<u8>, state: InflateState, unread: u64 }
+
+/// Feeds `input` in reads of `step` bytes, taking the output `limit` bytes at a time.
+priv fn inflated(input: [u8], step: u64, limit: u64) -> Inflated {
+    let z = Inflater.new()
+    let bytes: Vec<u8> = []
+    let used: u64 = 0
+    let from: u64 = 0
+    while from < input.len() {
+        let end = std.num.min<u64>(from + step, input.len())
+        let at: u64 = 0
+        loop {
+            let out: Vec<u8> = []
+            Inflater.inflate_into(mut z, input[from..end], mut at, limit, mut out)
+            if out.is_empty() { break }
+            bytes.push_bytes(out)
+        }
+        used += at
+        from = end
+    }
+    Inflated { bytes: bytes, state: z.state, unread: input.len() - used }
+}
+
+/// Made with zlib: two messages, each ended by a sync flush, then the end of the stream.
+priv const FIRST: [u8; 25] = b"\x78\x9c\x8a\xcc\x2f\x55\x48\x4b\x4d\xcd\x51\xc8\x48\x2c\x28\xa8\xd4\xe3\xe5\x02\x00\x00\x00\xff\xff"
+priv const SECOND: [u8; 11] = b"\x8a\x44\x17\xb0\x53\x00\x00\x00\x00\xff\xff"
+priv const END: [u8; 6] = b"\x03\x00\xe0\xec\x0b\x5f"
+
+test "a flushed message comes out before anything else arrives" {
+    let z = Inflater.new()
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    Inflater.inflate_into(mut z, FIRST, mut at, 1000, mut out)
+    assert out == b"You feel happy.\r\n"
+    out.clear()
+    at = 0
+    Inflater.inflate_into(mut z, SECOND, mut at, 1000, mut out)
+    assert out == b"You feel happy.\r\n> "
+}
+
+test "bytes after the end of the stream are left for the caller" {
+    let input: Vec<u8> = []
+    input.push_bytes(FIRST)
+    input.push_bytes(SECOND)
+    input.push_bytes(END)
+    input.push_bytes(b"plain")
+    // Reads of one byte would each leave theirs unread, so only the first read size covers the tail.
+    let got = inflated(input, 1000, 1000)
+    assert got == Inflated { bytes: b"You feel happy.\r\nYou feel happy.\r\n> ", state: .Done, unread: 5 }
+}
+
+test "corrupt streams fail" {
+    let cases: Vec<Vec<u8>> = [
+        // Not deflate, a bad header check, and a preset dictionary.
+        b"\x79\x9c"
+        b"\x78\x9d"
+        b"\x78\xbb"
+        // Block type 3, and a stored block whose length check is wrong.
+        b"\x78\x9c\x07"
+        b"\x78\x9c\x01\x01\x00\x00\x00"
+        // A match reaching back before the start.
+        b"\x78\x9c\x03\x02\x00"
+        // A wrong checksum on an empty stream.
+        b"\x78\x9c\x03\x00\x00\x00\x00\x02"
+    ]
+    for input in cases { assert inflated(input, 1, 1000).state == .Failed }
+}
+
+test "whatever std compresses comes back, at any level, read size and limit" {
+    verify.property(name: "inflate", seed: 1, trials: 300) { mut t =>
+        // Few distinct bytes make long matches, many make stored blocks.
+        let kinds = t.uint_span(1, 256)
+        let input: Vec<u8> = []
+        for _ in 0..t.uint_span(0, 3000) { input.push(t.pick(kinds).to_u8()) }
+        let packed = std.compress.deflate.deflate_zlib_level(input, t.uint_span(0, 9).to_u8())
+        inflated(packed, t.uint_span(1, 400), t.uint_span(1, 400)) == Inflated { bytes: input, state: .Done, unread: 0 }
+    }
+}
