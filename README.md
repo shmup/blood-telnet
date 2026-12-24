@@ -38,20 +38,26 @@ priv fn new_session() -> telnet.Session {
 Then pass it the data from each socket read:
 
 ```blood
+/// The server's compressed stream was corrupt, so nothing more can be read from it.
+priv struct CorruptStream {}
+
 /// Handles one read from the socket and returns the bytes to send back.
-priv fn receive(mut session: telnet.Session, input: [u8]) -> Vec<u8> needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn receive(mut session: telnet.Session, input: [u8]) -> Vec<u8> needs { std.sys.Stdio } fails { std.sys.IoError, CorruptStream } {
     let at: u64 = 0
     while session.next(input, mut at) is .Some(event) {
         match event {
             .Text(bytes) => std.sys.Stdio.write_out(bytes)?,
             .Gmcp { package, json } => std.sys.Stdio.eprintln("$package ${std.text.from_utf8_lossy(json)}"),
-            .CompressionFailed => std.sys.Stdio.eprintln("corrupt stream, close the connection"),
+            .CompressionFailed => fail CorruptStream {},
             _ => {},
         }
     }
     session.take_output()
 }
 ```
+
+If `receive` fails, close the connection. After a corrupt stream the session
+drops everything else it is given.
 
 `send_text`, `send_gmcp` and the other `send_` functions only queue data. Call
 `take_output` afterwards and write the result to the socket.
