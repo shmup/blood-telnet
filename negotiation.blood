@@ -42,7 +42,7 @@ pub fn Negotiation.is_enabled(n: Negotiation, side: Side, option: u8) -> bool {
 
 /// Handles a message from the peer. `agree` says whether to accept if it is asking to enable the option.
 pub fn Negotiation.receive(mut n: Negotiation, verb: Verb, option: u8, agree: bool) -> Negotiation.Outcome {
-    let side: Side = if verb is .Will | .Wont { .Remote } else { .Local }
+    let side = side_of(verb)
     let on = verb is .Will | .Do
     let at = side.slot(option)
     let old = n.states[at]
@@ -64,6 +64,9 @@ priv fn Negotiation.request(mut n: Negotiation, side: Side, option: u8, on: bool
     n.states[at] = step.state
     verb_to_send(side, step.send)
 }
+
+/// The side a peer's message is about.
+priv fn side_of(verb: Verb) -> Side { if verb is .Will | .Wont { .Remote } else { .Local } }
 
 /// Where an option is in `Negotiation.states`.
 priv fn Side.slot(side: Side, option: u8) -> u64 {

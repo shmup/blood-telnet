@@ -1,0 +1,7 @@
+/// Codes for common options and commands. `Session` handles them itself unless noted. Allow or enable these
+/// options like any other.
+namespace telnet
+
+/// RFC 857. `Session` only negotiates it. A server that turns it on is asking the client to stop showing
+/// what's typed, which MUDs use to hide passwords.
+pub const OPTION_ECHO: u8 = 1

@@ -1,0 +1,89 @@
+namespace telnet
+
+/// Feeds `input` in reads of `step` bytes and returns every event.
+priv fn feed(mut s: Session, input: [u8], step: u64) -> Vec<Session.Event> {
+    let out: Vec<Session.Event> = []
+    let from: u64 = 0
+    while from < input.len() {
+        let end = std.num.min<u64>(from + step, input.len())
+        let at: u64 = 0
+        while s.next(input[from..end], mut at) is .Some(e) { out.push(e.clone()) }
+        from = end
+    }
+    out
+}
+
+test "allowed options are accepted and the rest refused (libtelnet rfc1143)" {
+    let input = b"\xff\xfd\x5d\xff\xfd\x5d\xff\xfd\x1f\xff\xfe\x5d\xff\xfe\x5d"
+    for step in 1..=input.len() {
+        let s = Session.new()
+        s.allow(.Local, 93)
+        assert feed(mut s, input, step) == [
+            .Option { side: .Local, option: 93, change: .Enabled },
+            .Option { side: .Local, option: 93, change: .Disabled },
+        ]
+        assert s.take_output() == b"\xff\xfb\x5d\xff\xfc\x1f\xff\xfc\x5d"
+        assert s.take_output() == []
+    }
+}
+
+test "allowing one side leaves the other refused" {
+    let s = Session.new()
+    s.allow(.Remote, 1)
+    feed(mut s, b"\xff\xfd\x01\xff\xfb\x01", 9)
+    assert s.take_output() == b"\xff\xfc\x01\xff\xfd\x01"
+    assert s.is_enabled(.Remote, 1) && !s.is_enabled(.Local, 1)
+}
+
+test "enabling asks once and reports the answer" {
+    let s = Session.new()
+    s.enable(.Remote, 201)
+    s.enable(.Local, 24)
+    assert s.take_output() == b"\xff\xfd\xc9\xff\xfb\x18"
+    assert feed(mut s, b"\xff\xfb\xc9\xff\xfe\x18", 9) == [
+        .Option { side: .Remote, option: 201, change: .Enabled },
+        .Option { side: .Local, option: 24, change: .Refused },
+    ]
+    assert s.take_output() == []
+}
+
+test "a disabled option stays off when the peer offers it again" {
+    let s = Session.new()
+    s.allow(.Remote, 1)
+    feed(mut s, b"\xff\xfb\x01", 9)
+    s.take_output()
+    s.disable(.Remote, 1)
+    assert !s.is_enabled(.Remote, 1)
+    assert feed(mut s, b"\xff\xfc\x01\xff\xfb\x01", 9) == []
+    assert s.take_output() == b"\xff\xfe\x01\xff\xfe\x01"
+}
+
+test "text and other events pass through around negotiation" {
+    let s = Session.new()
+    assert feed(mut s, b"hi\xff\xfb\x03\xff\xf9\xff\xfa\xc9x\xff\xf0\xff\xfa\x18\xff\xf9", 99) == [
+        .Text(b"hi"),
+        .Command(249),
+        .Subnegotiation { option: 201, data: b"x" },
+        .Malformed(24),
+        .Command(249),
+    ]
+    assert s.take_output() == b"\xff\xfe\x03"
+}
+
+test "bytes after an option change are left for the caller" {
+    let s = Session.new()
+    s.allow(.Remote, 86)
+    let input = b"\xff\xfb\x56rest"
+    let at: u64 = 0
+    assert s.next(input, mut at) == .Some(.Option { side: .Remote, option: 86, change: .Enabled })
+    assert at == 3
+}
+
+test "sending escapes data and keeps its order with replies" {
+    let s = Session.new()
+    s.send_text(b"a\xff")
+    feed(mut s, b"\xff\xfd\x01", 9)
+    s.send_command(249)
+    s.send_subnegotiation(31, b"\x00\xff")
+    assert s.take_output() == b"a\xff\xff\xff\xfc\x01\xff\xf9\xff\xfa\x1f\x00\xff\xff\xff\xf0"
+}

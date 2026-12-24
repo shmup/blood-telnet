@@ -1,0 +1,107 @@
+/// One end of a telnet connection: parses input, answers option negotiation and collects the bytes to send.
+namespace telnet
+
+@derive(Eq, Show)
+pub enum Session.Event {
+    /// Unescaped data. One run of text can arrive as several events.
+    Text { bytes: Vec<u8> }
+    Command { code: u8 }
+    /// Passed on even if the option is off, since some peers send data without negotiating first.
+    Subnegotiation { option: u8, data: Vec<u8> }
+    /// A subnegotiation over the size limit. Its data was dropped.
+    Oversized { option: u8 }
+    /// A subnegotiation cut off by another command. Its data was dropped.
+    Malformed { option: u8 }
+    /// An option changed. Any reply is already in the output.
+    Option { side: Side, option: u8, change: Change }
+}
+
+pub struct Session {
+    priv parser: Parser
+    priv negotiation: Negotiation
+    priv allowed_local: Vec<bool>
+    priv allowed_remote: Vec<bool>
+    priv output: Vec<u8>
+}
+
+/// Every option is refused until it is allowed or enabled.
+pub fn Session.new() -> Session { Session.with_max_subnegotiation(DEFAULT_MAX_SUBNEGOTIATION) }
+
+pub fn Session.with_max_subnegotiation(max_subnegotiation: u64) -> Session {
+    Session {
+        parser: Parser.with_max_subnegotiation(max_subnegotiation)
+        negotiation: Negotiation.new()
+        allowed_local: Vec.filled(256, false)
+        allowed_remote: Vec.filled(256, false)
+        output: []
+    }
+}
+
+/// Accepts the option if the peer asks for it, without asking first.
+pub fn Session.allow(mut s: Session, side: Side, option: u8) { s.set_allowed(side, option, true) }
+
+/// Allows the option and asks the peer for it.
+pub fn Session.enable(mut s: Session, side: Side, option: u8) {
+    s.set_allowed(side, option, true)
+    let verb = s.negotiation.enable(side, option)
+    s.negotiate(verb, option)
+}
+
+/// Turns the option off, and refuses it if the peer asks for it again.
+pub fn Session.disable(mut s: Session, side: Side, option: u8) {
+    s.set_allowed(side, option, false)
+    let verb = s.negotiation.disable(side, option)
+    s.negotiate(verb, option)
+}
+
+pub fn Session.is_enabled(s: Session, side: Side, option: u8) -> bool { s.negotiation.is_enabled(side, option) }
+
+/// Works like `Parser.next`, but negotiation is answered here and only reported when an option changes.
+/// Replies may be waiting in the output even when this returns `.None`.
+pub fn Session.next(mut s: Session, input: [u8], mut at: u64) -> Option<Session.Event> {
+    while s.parser.next(input, mut at) is .Some(event) {
+        match event {
+            .Text(bytes) => return .Some(.Text(bytes)),
+            .Command(code) => return .Some(.Command(code)),
+            .Subnegotiation { option, data } => return .Some(.Subnegotiation { option: option, data: data }),
+            .Oversized(option) => return .Some(.Oversized(option)),
+            .Malformed(option) => return .Some(.Malformed(option)),
+            .Negotiate { verb, option } => {
+                let side = side_of(verb)
+                let agree = match side {
+                    .Local => s.allowed_local[option.to_u64()],
+                    .Remote => s.allowed_remote[option.to_u64()],
+                }
+                let outcome = s.negotiation.receive(verb, option, agree)
+                s.negotiate(outcome.reply, option)
+                if outcome.change is .Some(change) {
+                    return .Some(.Option { side: side, option: option, change: change })
+                }
+            },
+        }
+    }
+    .None
+}
+
+pub fn Session.send_text(mut s: Session, bytes: [u8]) { push_text(mut s.output, bytes) }
+
+pub fn Session.send_command(mut s: Session, code: u8) { push_command(mut s.output, code) }
+
+pub fn Session.send_subnegotiation(mut s: Session, option: u8, data: [u8]) {
+    push_subnegotiation(mut s.output, option, data)
+}
+
+/// Takes the bytes waiting to be sent to the peer, leaving none behind.
+pub fn Session.take_output(mut s: Session) -> Vec<u8> { std.mem.take(mut s.output) }
+
+priv fn Session.set_allowed(mut s: Session, side: Side, option: u8, allowed: bool) {
+    match side {
+        .Local => { s.allowed_local[option.to_u64()] = allowed },
+        .Remote => { s.allowed_remote[option.to_u64()] = allowed },
+    }
+}
+
+/// Sends `verb`, if there is one to send.
+priv fn Session.negotiate(mut s: Session, verb: Option<Verb>, option: u8) {
+    if verb is .Some(v) { push_negotiate(mut s.output, v, option) }
+}
