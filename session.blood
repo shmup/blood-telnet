@@ -9,6 +9,9 @@ pub enum Session.Event {
     /// Unescaped data. One run of text can arrive as several events.
     Text { bytes: Vec<u8> }
     Command { code: u8 }
+    /// The peer sent GA or EOR, so the text before this is a whole prompt. One that the options say
+    /// to ignore (RFC 858, RFC 885) arrives as a `.Command` instead.
+    EndOfPrompt
     /// Passed on even if the option is off, since some peers send data without negotiating first.
     Subnegotiation { option: u8, data: Vec<u8> }
     /// A subnegotiation over the size limit. Its data was dropped.
@@ -77,7 +80,9 @@ pub fn Session.next(mut s: Session, input: [u8], mut at: u64) -> Option<Session.
     while s.parser.next(input, mut at) is .Some(event) {
         match event {
             .Text(bytes) => return .Some(.Text(bytes)),
-            .Command(code) => return .Some(.Command(code)),
+            .Command(code) => {
+                return .Some(if s.ends_prompt(code) { .EndOfPrompt } else { .Command(code) })
+            },
             .Subnegotiation { option, data } => {
                 if option == OPTION_TERMINAL_TYPE && data == [TERMINAL_TYPE_SEND] && s.is_enabled(.Local, option) {
                     s.send_terminal_type()
@@ -130,6 +135,14 @@ pub fn Session.set_terminal_types(mut s: Session, move names: Vec<str>) {
 
 /// Takes the bytes waiting to be sent to the peer, leaving none behind.
 pub fn Session.take_output(mut s: Session) -> Vec<u8> { std.mem.take(mut s.output) }
+
+priv fn Session.ends_prompt(s: Session, code: u8) -> bool {
+    match code {
+        COMMAND_GO_AHEAD => !s.is_enabled(.Remote, OPTION_SUPPRESS_GO_AHEAD),
+        COMMAND_END_OF_RECORD => s.is_enabled(.Remote, OPTION_END_OF_RECORD),
+        _ => false,
+    }
+}
 
 /// Runs when one of our own options comes on.
 priv fn Session.start_option(mut s: Session, option: u8) {

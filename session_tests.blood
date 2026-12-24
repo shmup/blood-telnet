@@ -60,12 +60,12 @@ test "a disabled option stays off when the peer offers it again" {
 
 test "text and other events pass through around negotiation" {
     let s = Session.new()
-    assert feed(mut s, b"hi\xff\xfb\x03\xff\xf9\xff\xfa\xc9x\xff\xf0\xff\xfa\x18\xff\xf9", 99) == [
+    assert feed(mut s, b"hi\xff\xfb\x03\xff\xf1\xff\xfa\xc9x\xff\xf0\xff\xfa\x18\xff\xf1", 99) == [
         .Text(b"hi"),
-        .Command(249),
+        .Command(241),
         .Subnegotiation { option: 201, data: b"x" },
         .Malformed(24),
-        .Command(249),
+        .Command(241),
     ]
     assert s.take_output() == b"\xff\xfe\x03"
 }
@@ -181,4 +181,29 @@ test "a terminal type request is not answered while the option is off" {
     let s = Session.new()
     assert feed(mut s, b"\xff\xfa\x18\x01\xff\xf0", 9) == [.Subnegotiation { option: 24, data: b"\x01" }]
     assert s.take_output() == []
+}
+
+test "GA ends a prompt until the peer suppresses it (RFC 858)" {
+    let s = Session.new()
+    s.allow(.Remote, OPTION_SUPPRESS_GO_AHEAD)
+    let input = b"HP> \xff\xf9\xff\xfb\x03\xff\xf9\xff\xfc\x03\xff\xf9"
+    assert feed(mut s, input, 99) == [
+        .Text(b"HP> "),
+        .EndOfPrompt,
+        .Option { side: .Remote, option: 3, change: .Enabled },
+        .Command(249),
+        .Option { side: .Remote, option: 3, change: .Disabled },
+        .EndOfPrompt,
+    ]
+}
+
+test "EOR ends a prompt only once the option is on (RFC 885)" {
+    let s = Session.new()
+    s.allow(.Remote, OPTION_END_OF_RECORD)
+    assert feed(mut s, b"\xff\xef\xff\xfb\x19HP> \xff\xef", 99) == [
+        .Command(239),
+        .Option { side: .Remote, option: 25, change: .Enabled },
+        .Text(b"HP> "),
+        .EndOfPrompt,
+    ]
 }

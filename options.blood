@@ -8,6 +8,18 @@ pub const OPTION_WINDOW_SIZE: u8 = 31
 /// RFC 1091, often called TTYPE. The client is the `.Local` side.
 pub const OPTION_TERMINAL_TYPE: u8 = 24
 
+/// RFC 885. While the peer has this on, its EOR commands arrive as `.EndOfPrompt`.
+pub const OPTION_END_OF_RECORD: u8 = 25
+
+/// RFC 858. While the peer has this on, its GA commands no longer mean the end of a prompt.
+pub const OPTION_SUPPRESS_GO_AHEAD: u8 = 3
+
 /// RFC 857. `Session` only negotiates it. A server that turns it on is asking the client to stop showing
 /// what's typed, which MUDs use to hide passwords.
 pub const OPTION_ECHO: u8 = 1
+
+/// GA (RFC 854).
+pub const COMMAND_GO_AHEAD: u8 = 249
+
+/// EOR (RFC 885).
+pub const COMMAND_END_OF_RECORD: u8 = 239
