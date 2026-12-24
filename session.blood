@@ -178,7 +178,7 @@ pub fn Session.take_output(mut s: Session) -> Vec<u8> { std.mem.take(mut s.outpu
 
 /// Acts on what the parser found, and returns what to report, if anything.
 priv fn Session.handle(mut s: Session, move event: Parser.Event) -> Option<Session.Event> {
-    match event {
+    match move event {
         .Text(bytes) => return .Some(.Text(bytes)),
         .Command(code) => {
             return .Some(if s.ends_prompt(code) { .EndOfPrompt } else { .Command(code) })
