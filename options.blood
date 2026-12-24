@@ -18,6 +18,10 @@ pub const OPTION_SUPPRESS_GO_AHEAD: u8 = 3
 /// side that turns it on, so a client allows `.Remote`. Messages then go both ways.
 pub const OPTION_GMCP: u8 = 201
 
+/// Mud Client Compression Protocol 2, https://tintin.mudhalla.net/protocols/mccp/. The server compresses
+/// what it sends, so a client allows `.Remote`. Compressing our own output isn't built.
+pub const OPTION_MCCP2: u8 = 86
+
 /// RFC 2066. Allow `.Remote` to answer the peer's requests, and `.Local` to send it our own.
 pub const OPTION_CHARSET: u8 = 42
 

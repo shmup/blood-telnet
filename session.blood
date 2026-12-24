@@ -4,6 +4,9 @@ namespace telnet
 priv const TERMINAL_TYPE_IS: u8 = 0
 priv const TERMINAL_TYPE_SEND: u8 = 1
 
+/// About how many bytes to decompress at a time, so a tiny read that unpacks to gigabytes can't fill memory.
+priv const PLAIN_LIMIT: u64 = 16_384
+
 @derive(Eq, Show)
 pub enum Session.Event {
     /// Unescaped data. One run of text can arrive as several events.
@@ -19,6 +22,13 @@ pub enum Session.Event {
     Charset { name: str }
     /// The peer turned down our character sets, so nothing changes.
     CharsetRejected
+    /// The peer compresses everything after this (MCCP2). `Session.next` unpacks it, so nothing else changes.
+    CompressionStarted
+    /// The compressed stream ended as it should, and plain bytes follow. The peer may start another.
+    CompressionEnded
+    /// The compressed stream was corrupt. There's no way to find where it ends, so all later input is
+    /// dropped. Close the connection.
+    CompressionFailed
     /// Passed on even if the option is off, since some peers send data without negotiating first.
     Subnegotiation { option: u8, data: Vec<u8> }
     /// A subnegotiation over the size limit. Its data was dropped.
@@ -33,6 +43,15 @@ pub enum Session.Event {
 @derive(Copy)
 priv struct WindowSize { width: u16, height: u16 }
 
+/// Whether the peer is compressing what it sends.
+@derive(Copy, Eq, Show)
+priv enum Session.Compression {
+    Off
+    On
+    /// The stream was corrupt, so the connection can't be read any more.
+    Failed
+}
+
 pub struct Session {
     priv parser: Parser
     priv negotiation: Negotiation
@@ -45,6 +64,11 @@ pub struct Session {
     priv charsets: Vec<str>
     /// Our own request is waiting for an answer.
     priv charset_requested: bool
+    priv compression: Session.Compression
+    priv inflater: Inflater
+    /// Decompressed bytes. The ones from `plain_at` on haven't been parsed.
+    priv plain: Vec<u8>
+    priv plain_at: u64
     priv output: Vec<u8>
 }
 
@@ -62,6 +86,10 @@ pub fn Session.with_max_subnegotiation(max_subnegotiation: u64) -> Session {
         terminal_types_sent: 0
         charsets: []
         charset_requested: false
+        compression: .Off
+        inflater: Inflater.new()
+        plain: []
+        plain_at: 0
         output: []
     }
 }
@@ -89,42 +117,26 @@ pub fn Session.is_enabled(s: Session, side: Side, option: u8) -> bool { s.negoti
 /// Requests for our terminal type, and for character sets we don't have, are answered without being reported.
 /// Replies may be waiting in the output even when this returns `.None`.
 pub fn Session.next(mut s: Session, input: [u8], mut at: u64) -> Option<Session.Event> {
-    while s.parser.next(input, mut at) is .Some(event) {
-        match event {
-            .Text(bytes) => return .Some(.Text(bytes)),
-            .Command(code) => {
-                return .Some(if s.ends_prompt(code) { .EndOfPrompt } else { .Command(code) })
+    loop {
+        match s.compression {
+            .Off => {
+                let .Some(event) = s.parser.next(input, mut at) else { return .None }
+                if s.handle(move event) is .Some(e) { return .Some(e) }
             },
-            .Subnegotiation { option, data } => {
-                if option == OPTION_TERMINAL_TYPE && data == [TERMINAL_TYPE_SEND] && s.is_enabled(.Local, option) {
-                    s.send_terminal_type()
-                } else if option == OPTION_GMCP && s.is_on(option) {
-                    let message = split_gmcp(data)
-                    return .Some(.Gmcp { package: message.package, json: message.json })
-                } else if option == OPTION_CHARSET && s.is_on(option) {
-                    if s.receive_charset(data) is .Some(e) { return .Some(e) }
+            .On => {
+                if s.parser.next(s.plain, mut s.plain_at) is .Some(event) {
+                    if s.handle(move event) is .Some(e) { return .Some(e) }
                 } else {
-                    return .Some(.Subnegotiation { option: option, data: data })
+                    if s.decompress(input, mut at) is .Some(e) { return .Some(e) }
+                    if s.plain.is_empty() { return .None }
                 }
             },
-            .Oversized(option) => return .Some(.Oversized(option)),
-            .Malformed(option) => return .Some(.Malformed(option)),
-            .Negotiate { verb, option } => {
-                let side = side_of(verb)
-                let agree = match side {
-                    .Local => s.allowed_local[option.to_u64()],
-                    .Remote => s.allowed_remote[option.to_u64()],
-                }
-                let outcome = s.negotiation.receive(verb, option, agree)
-                s.negotiate(outcome.reply, option)
-                if outcome.change is .Some(change) {
-                    if side == .Local && change == .Enabled { s.start_option(option) }
-                    return .Some(.Option { side: side, option: option, change: change })
-                }
+            .Failed => {
+                at = input.len()
+                return .None
             },
         }
     }
-    .None
 }
 
 pub fn Session.send_text(mut s: Session, bytes: [u8]) { push_text(mut s.output, bytes) }
@@ -163,6 +175,66 @@ pub fn Session.set_charsets(mut s: Session, move names: Vec<str>) { s.charsets =
 
 /// Takes the bytes waiting to be sent to the peer, leaving none behind.
 pub fn Session.take_output(mut s: Session) -> Vec<u8> { std.mem.take(mut s.output) }
+
+/// Acts on what the parser found, and returns what to report, if anything.
+priv fn Session.handle(mut s: Session, move event: Parser.Event) -> Option<Session.Event> {
+    match event {
+        .Text(bytes) => return .Some(.Text(bytes)),
+        .Command(code) => {
+            return .Some(if s.ends_prompt(code) { .EndOfPrompt } else { .Command(code) })
+        },
+        .Subnegotiation { option, data } => {
+            if option == OPTION_TERMINAL_TYPE && data == [TERMINAL_TYPE_SEND] && s.is_enabled(.Local, option) {
+                s.send_terminal_type()
+            } else if option == OPTION_GMCP && s.is_on(option) {
+                let message = split_gmcp(data)
+                return .Some(.Gmcp { package: message.package, json: message.json })
+            } else if option == OPTION_CHARSET && s.is_on(option) {
+                if s.receive_charset(data) is .Some(e) { return .Some(e) }
+            } else if option == OPTION_MCCP2 && s.compression is .Off && may_be_on(s.negotiation, .Remote, option) {
+                s.compression = .On
+                s.inflater = Inflater.new()
+                return .Some(.CompressionStarted)
+            } else {
+                return .Some(.Subnegotiation { option: option, data: data })
+            }
+        },
+        .Oversized(option) => return .Some(.Oversized(option)),
+        .Malformed(option) => return .Some(.Malformed(option)),
+        .Negotiate { verb, option } => {
+            let side = side_of(verb)
+            let agree = match side {
+                .Local => s.allowed_local[option.to_u64()],
+                .Remote => s.allowed_remote[option.to_u64()],
+            }
+            let outcome = s.negotiation.receive(verb, option, agree)
+            s.negotiate(outcome.reply, option)
+            if outcome.change is .Some(change) {
+                if side == .Local && change == .Enabled { s.start_option(option) }
+                return .Some(.Option { side: side, option: option, change: change })
+            }
+        },
+    }
+    .None
+}
+
+/// Refills `plain` once it has all been parsed. Leaves it empty if there's nothing more to unpack, and
+/// returns an event if that's because the stream is over.
+priv fn Session.decompress(mut s: Session, input: [u8], mut at: u64) -> Option<Session.Event> {
+    s.plain.clear()
+    s.plain_at = 0
+    Inflater.inflate_into(mut s.inflater, input, mut at, PLAIN_LIMIT, mut s.plain)
+    if !s.plain.is_empty() { return .None }
+    if s.inflater.state is .Done {
+        s.compression = .Off
+        return .Some(.CompressionEnded)
+    }
+    if s.inflater.state is .Failed {
+        s.compression = .Failed
+        return .Some(.CompressionFailed)
+    }
+    .None
+}
 
 /// Whether an option that carries data both ways is on, whichever end turned it on.
 priv fn Session.is_on(s: Session, option: u8) -> bool { s.is_enabled(.Local, option) || s.is_enabled(.Remote, option) }

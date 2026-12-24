@@ -40,6 +40,11 @@ pub fn Negotiation.is_enabled(n: Negotiation, side: Side, option: u8) -> bool {
     n.states[side.slot(option)] == .Yes
 }
 
+/// Whether the peer may still think an option is on, because it hasn't answered our request to turn it off.
+priv fn may_be_on(n: Negotiation, side: Side, option: u8) -> bool {
+    n.states[side.slot(option)] is .Yes | .WantNo | .WantNoThenYes
+}
+
 /// Handles a message from the peer. `agree` says whether to accept if it is asking to enable the option.
 pub fn Negotiation.receive(mut n: Negotiation, verb: Verb, option: u8, agree: bool) -> Negotiation.Outcome {
     let side = side_of(verb)
