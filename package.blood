@@ -1,0 +1,7 @@
+/// Telnet for MUD clients and servers. Bytes in, events and reply bytes out; the caller owns the socket.
+Package {
+    name: "telnet"
+    version: "0.1.0"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}
