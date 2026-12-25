@@ -391,3 +391,21 @@ test "a small read that unpacks to a lot comes out in pieces" {
     assert count == 200_000
     assert most < PLAIN_LIMIT + 258
 }
+
+test "a capture is decompressed and has the telnet commands, at any read size" {
+    for step in 1..=COMPRESSED.len() {
+        let s = compression_session()
+        s.start_capture()
+        feed(mut s, COMPRESSED, step)
+        s.stop_capture()
+        feed(mut s, b"more", 99)
+        assert s.take_captured() == b"\xff\xfb\x56\xff\xfa\x56\xff\xf0hp: 10\xff\xf9byeplain"
+        assert s.take_captured() == []
+    }
+}
+
+test "nothing is captured without asking" {
+    let s = compression_session()
+    feed(mut s, COMPRESSED, 99)
+    assert s.take_captured() == []
+}

@@ -69,6 +69,8 @@ pub struct Session {
     /// Decompressed bytes. The ones from `plain_at` on haven't been parsed.
     priv plain: Vec<u8>
     priv plain_at: u64
+    priv is_capturing: bool
+    priv captured: Vec<u8>
     priv output: Vec<u8>
 }
 
@@ -90,6 +92,8 @@ pub fn Session.with_max_subnegotiation(max_subnegotiation: u64) -> Session {
         inflater: Inflater.new()
         plain: []
         plain_at: 0
+        is_capturing: false
+        captured: []
         output: []
     }
 }
@@ -120,7 +124,10 @@ pub fn Session.next(mut s: Session, input: [u8], mut at: u64) -> Option<Session.
     loop {
         match s.compression {
             .Off => {
-                let .Some(event) = s.parser.next(input, mut at) else { return .None }
+                let start = at
+                let found = s.parser.next(input, mut at)
+                if s.is_capturing { s.captured.push_bytes(input[start..at]) }
+                let .Some(event) = move found else { return .None }
                 if s.handle(move event) is .Some(e) { return .Some(e) }
             },
             .On => {
@@ -173,6 +180,16 @@ pub fn Session.set_terminal_types(mut s: Session, move names: Vec<str>) {
 /// rejection. The list is also sent as our own request when the `.Local` side comes on.
 pub fn Session.set_charsets(mut s: Session, move names: Vec<str>) { s.charsets = move names }
 
+/// Keeps a copy of everything `next` reads from now on, for finding out what a peer really sends. It's decompressed,
+/// with the telnet commands still in it. Call `take_captured` often, since there's no limit on how much is kept.
+pub fn Session.start_capture(mut s: Session) { s.is_capturing = true }
+
+/// Stops keeping a copy. `take_captured` still returns what was kept before this.
+pub fn Session.stop_capture(mut s: Session) { s.is_capturing = false }
+
+/// Takes the bytes captured so far, leaving none behind.
+pub fn Session.take_captured(mut s: Session) -> Vec<u8> { std.mem.take(mut s.captured) }
+
 /// Takes the bytes waiting to be sent to the peer, leaving none behind.
 pub fn Session.take_output(mut s: Session) -> Vec<u8> { std.mem.take(mut s.output) }
 
@@ -224,6 +241,7 @@ priv fn Session.decompress(mut s: Session, input: [u8], mut at: u64) -> Option<S
     s.plain.clear()
     s.plain_at = 0
     Inflater.inflate_into(mut s.inflater, input, mut at, PLAIN_LIMIT, mut s.plain)
+    if s.is_capturing { s.captured.push_bytes(s.plain) }
     if !s.plain.is_empty() { return .None }
     if s.inflater.state is .Done {
         s.compression = .Off

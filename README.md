@@ -15,7 +15,7 @@ It supports:
 ## Install
 
 ```sh
-blood pkg add github:shmup/blood-telnet@v0.1.0 --name=telnet
+blood pkg add github:shmup/blood-telnet@v0.1.1 --name=telnet
 ```
 
 Tested on Blood 0.0.22. Blood is pre-alpha, so other versions may not work.
@@ -61,6 +61,10 @@ drops everything else it is given.
 
 `send_text`, `send_gmcp` and the other `send_` functions only queue data. Call
 `take_output` afterwards and write the result to the socket.
+
+To see what a server really sends, call `start_capture`. From then on
+`take_captured` returns a copy of everything the session has read, decompressed
+and with the telnet commands still in it.
 
 The events are defined in `session.blood` and the option codes in
 `options.blood`. `Parser` and `Negotiation` can also be used without `Session`.
