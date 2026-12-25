@@ -18,7 +18,7 @@ It supports:
 blood pkg add github:shmup/blood-telnet@v0.1.1 --name=telnet
 ```
 
-Tested on Blood 0.0.22. Blood is pre-alpha, so other versions may not work.
+Tested on Blood 0.0.23. Blood is pre-alpha, so other versions may not work.
 
 ## Usage
 
